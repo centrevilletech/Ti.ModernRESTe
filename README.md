@@ -206,7 +206,7 @@ Callbacks receive `(data, response)`.
 | `authStatuses` | `[401]` | statuses after which a hook's `'retry'` may re-send any request |
 | `interceptors` | | `{ request, response, error }`, see [Interceptors](#interceptors) |
 | `retry` | off | `true` or a [policy](#retries) |
-| `idempotency` | | `{ header: 'Idempotency-Key', methods: ['POST'], generate }` |
+| `idempotency` | | `{ header: 'Idempotency-Key', field, methods: ['POST'], generate }`; `field` sends the key in the request body, see [Keys in the body](#keys-in-the-body) |
 | `cache` | | `{ store, maxEntries: 100, defaults, scope }`, see [Caching](#caching) |
 | `dedupe` | `false` | identical GETs in flight share one request |
 | `pagination` | | defaults for paginated methods |
@@ -256,7 +256,7 @@ Static members: `Reste.ResteError`, `Reste.createAbortController()`,
 | `expects` | names that must be present in the params or the body |
 | `encodeParams: false` | send path values as given |
 | `retry` | `true` or a policy: repeating this request is harmless whatever its verb; `false`: never retry it |
-| `idempotent` | every call carries an idempotency key |
+| `idempotent` | every call carries an idempotency key; `{ field: 'event_id' }` or `{ header: 'X-Request-Key' }` also says where it goes |
 | `cache` | `true`, `'etag'`, a ttl in ms, or a policy |
 | `invalidates` | methods whose cached responses are dropped when this one succeeds |
 | `dedupe` | per method |
@@ -397,6 +397,35 @@ The same action with the same payload keeps its key until it succeeds or the
 server gives a definite refusal (a 4xx other than 408, 409, 425, 429); a
 changed payload gets a new key. `api.idempotency.key(action, payload)` and
 `.done(action)` do the same by hand.
+
+### Keys in the body
+
+Some APIs take the key as a field of the request body instead of a header:
+each write carries an `event_id` of its own, say. Name the field for every
+keyed method, or for one:
+
+```javascript
+idempotency: { field: 'event_id' }                                     // every keyed write
+{ name: 'addNote', post: 'notes', idempotent: { field: 'event_id' } }  // this method only
+{ name: 'upload', post: 'files', idempotent: { header: 'X-Request-Key' } }
+```
+
+The key then goes into the body under that name and no header is sent.
+Retries and named actions reuse it exactly as they reuse a header key, and
+it is on the handle, the response and the error as before.
+
+- A body that already holds the field keeps its value, and that value is the
+  call's key for every retry: a caller that makes its own ids keeps them,
+  and a write with one is repeatable even if its method is not keyed. The
+  `idempotencyKey` call option wins over both.
+- The caller's object is never changed: the key goes into a copy. A write
+  without a body gets one that holds only the key; a form body
+  (`form: true`) carries it as a form field.
+- GET and HEAD keep the key in the header. So does a body that cannot take a
+  field (a string, a blob): the log says so once. A body that a `beforeSend`
+  hook or an interceptor replaces gets the key back.
+- `idempotent: false` makes no key, and a field the caller filled in is then
+  sent as plain data.
 
 ## Caching
 

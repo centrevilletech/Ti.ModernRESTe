@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Idempotency keys in the request body: `idempotency: { field: 'event_id' }`
+  for every keyed write, or `idempotent: { field }` / `idempotent: { header }`
+  per method. Retries and named actions reuse the key as they do a header
+  key; a value the caller already put in the field becomes the call's key;
+  GET, HEAD and bodies that cannot take a field keep the header
+
 ## 2.0.0 — 2026-11-14
 
 The first release of this fork. It continues from upstream RESTe at its

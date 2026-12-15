@@ -768,6 +768,7 @@
 					body: undefined,
 					timeout: 0,
 					idempotencyKey: null,
+					keyField: null, // the body field that carries the key (null: the header)
 					action: null,
 					generation: state.generation,
 					attempt: 0,
@@ -871,8 +872,13 @@
 				ctx.body = options.body !== undefined ? options.body : (params ? params.body : undefined);
 				ctx.timeout = options.timeout || endpoint.timeout || config.timeout || 10000;
 
+				const field = endpoint.idempotent === false ? null : keyField(ctx);
+				const own = field && isPlainObject(ctx.body) && ctx.body[field] != null && ctx.body[field] !== ''
+					? String(ctx.body[field]) : null;
 				if (options.idempotencyKey) {
 					ctx.idempotencyKey = options.idempotencyKey;
+				} else if (own) {
+					ctx.idempotencyKey = own; // the caller made the event's key itself: it is the key of every retry
 				} else if (endpoint.idempotent === true
 					|| (endpoint.idempotent !== false && state.idempotency.methods.indexOf(ctx.method) !== -1)) {
 					if (options.action) {
@@ -882,6 +888,34 @@
 						ctx.idempotencyKey = state.keys.generate();
 					}
 				}
+				if (ctx.idempotencyKey && field) {
+					// Sent in the body: a copy, so the caller's object is never changed, and interceptors, hooks and the
+					// debug log see the body as it goes out. encodeBody() puts it back if a hook replaced the body.
+					ctx.keyField = field;
+					ctx.body = Object.assign({}, ctx.body, { [field]: ctx.idempotencyKey });
+				}
+			}
+
+			/**
+			 * The body field that carries this request's idempotency key, or null for the header: the method's
+			 * `idempotent: { field }`, else `config.idempotency.field`. A GET or HEAD has no body, and a body that is not
+			 * a plain object (a string, a blob) cannot take a field: those send the header.
+			 */
+			function keyField(ctx) {
+				const endpoint = ctx.endpoint;
+				const field = endpoint.keyField !== undefined ? endpoint.keyField : state.idempotency.field;
+				if (!field || ctx.method === 'GET' || ctx.method === 'HEAD') {
+					return null;
+				}
+				if (ctx.body !== undefined && !isPlainObject(ctx.body)) {
+					if (!state.warnedKeyField) {
+						state.warnedKeyField = true;
+						logger().always(endpoint.name + ': a body that is not an object cannot carry the idempotency key in "'
+							+ field + '"; it is sent in the ' + (endpoint.keyHeader || state.idempotency.header) + ' header.');
+					}
+					return null;
+				}
+				return field;
 			}
 
 			function resolveHeaders(ctx) {
@@ -906,8 +940,8 @@
 				if (ctx.options.headers) {
 					mergeHeaders(out, ctx.options.headers);
 				}
-				if (ctx.idempotencyKey) {
-					out[state.idempotency.header] = ctx.idempotencyKey;
+				if (ctx.idempotencyKey && !ctx.keyField) {
+					out[ctx.endpoint.keyHeader || state.idempotency.header] = ctx.idempotencyKey;
 				}
 				return out;
 			}
@@ -1238,6 +1272,15 @@
 			function encodeBody(ctx, headers) {
 				const endpoint = ctx.endpoint;
 				let body = ctx.body;
+				if (ctx.keyField) {
+					if (body === undefined || isPlainObject(body)) {
+						if (!body || body[ctx.keyField] == null) {
+							body = Object.assign({}, body, { [ctx.keyField]: ctx.idempotencyKey }); // a hook replaced the body
+						}
+					} else {
+						headers[endpoint.keyHeader || state.idempotency.header] = ctx.idempotencyKey; // a hook made it a string
+					}
+				}
 				const typeKey = headerKey(headers, 'Content-Type');
 				const type = typeKey ? String(headers[typeKey]).toLowerCase() : '';
 				if (endpoint.multipart || (body !== undefined && hasBinary(body))) {
@@ -2289,7 +2332,7 @@
 				logger: createLogger({}),
 				headers: [], // [{ name, value }], value may be a function
 				queryOptions: DEFAULT_QUERY_OPTIONS,
-				idempotency: { header: 'Idempotency-Key', methods: [] },
+				idempotency: { header: 'Idempotency-Key', field: null, methods: [] },
 				retry: null,
 				cacheDefaults: null,
 				cacheScope: null,
@@ -2391,7 +2434,11 @@
 					encodeParams: def.encodeParams !== undefined ? def.encodeParams : config.encodeParams !== false,
 					retry,
 					repeatable: def.retry !== undefined && def.retry !== false, // the endpoint says repeating it is harmless
-					idempotent: def.idempotent,
+					idempotent: isPlainObject(def.idempotent) ? true : def.idempotent,
+					// Where this method's key goes: `idempotent: { field }` puts it in the body, `{ header }` in that header;
+					// `true` (or no `idempotent`) follows the configuration (undefined: config.idempotency.field, else the header).
+					keyField: isPlainObject(def.idempotent) ? (typeof def.idempotent.field === 'string' && def.idempotent.field) || null : undefined,
+					keyHeader: isPlainObject(def.idempotent) && typeof def.idempotent.header === 'string' ? def.idempotent.header : null,
 					cache: normalizeCachePolicy(def.cache, null) ? normalizeCachePolicy(def.cache, state.cacheDefaults) : null,
 					invalidates: def.invalidates ? [].concat(def.invalidates) : null,
 					dedupe: def.dedupe,
@@ -2545,6 +2592,8 @@
 				const idempotency = config.idempotency;
 				state.idempotency = {
 					header: (isObject(idempotency) && idempotency.header) || 'Idempotency-Key',
+					// The body field that carries the key instead of the header (an API that keys writes on `event_id`).
+					field: isObject(idempotency) && typeof idempotency.field === 'string' && idempotency.field ? idempotency.field : null,
 					methods: isObject(idempotency) && Array.isArray(idempotency.methods) ? idempotency.methods.map(m => String(m).toUpperCase()) : []
 				};
 				state.keys = createKeys(isObject(idempotency) && isFunction(idempotency.generate) ? idempotency.generate : uuid);

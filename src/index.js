@@ -53,7 +53,7 @@ function Reste() {
 		logger: createLogger({}),
 		headers: [], // [{ name, value }], value may be a function
 		queryOptions: DEFAULT_QUERY_OPTIONS,
-		idempotency: { header: 'Idempotency-Key', methods: [] },
+		idempotency: { header: 'Idempotency-Key', field: null, methods: [] },
 		retry: null,
 		cacheDefaults: null,
 		cacheScope: null,
@@ -155,7 +155,11 @@ function Reste() {
 			encodeParams: def.encodeParams !== undefined ? def.encodeParams : config.encodeParams !== false,
 			retry,
 			repeatable: def.retry !== undefined && def.retry !== false, // the endpoint says repeating it is harmless
-			idempotent: def.idempotent,
+			idempotent: isPlainObject(def.idempotent) ? true : def.idempotent,
+			// Where this method's key goes: `idempotent: { field }` puts it in the body, `{ header }` in that header;
+			// `true` (or no `idempotent`) follows the configuration (undefined: config.idempotency.field, else the header).
+			keyField: isPlainObject(def.idempotent) ? (typeof def.idempotent.field === 'string' && def.idempotent.field) || null : undefined,
+			keyHeader: isPlainObject(def.idempotent) && typeof def.idempotent.header === 'string' ? def.idempotent.header : null,
 			cache: normalizeCachePolicy(def.cache, null) ? normalizeCachePolicy(def.cache, state.cacheDefaults) : null,
 			invalidates: def.invalidates ? [].concat(def.invalidates) : null,
 			dedupe: def.dedupe,
@@ -309,6 +313,8 @@ function Reste() {
 		const idempotency = config.idempotency;
 		state.idempotency = {
 			header: (isObject(idempotency) && idempotency.header) || 'Idempotency-Key',
+			// The body field that carries the key instead of the header (an API that keys writes on `event_id`).
+			field: isObject(idempotency) && typeof idempotency.field === 'string' && idempotency.field ? idempotency.field : null,
 			methods: isObject(idempotency) && Array.isArray(idempotency.methods) ? idempotency.methods.map(m => String(m).toUpperCase()) : []
 		};
 		state.keys = createKeys(isObject(idempotency) && isFunction(idempotency.generate) ? idempotency.generate : uuid);

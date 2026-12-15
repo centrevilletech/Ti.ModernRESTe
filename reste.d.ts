@@ -392,8 +392,12 @@ declare namespace Reste {
 		encodeParams?: boolean;
 		/** true (or a policy): repeating this request is harmless, whatever its HTTP method. false: never retry. */
 		retry?: boolean | number | RetryPolicy;
-		/** true: every call carries an Idempotency-Key (and may therefore be retried). */
-		idempotent?: boolean;
+		/**
+		 * true: every call carries an idempotency key (and may therefore be retried), placed as `config.idempotency`
+		 * says. An object also says where this method's key goes: `{ field: 'event_id' }` in the request body under
+		 * that name, `{ header: 'X-Request-Key' }` in that header.
+		 */
+		idempotent?: boolean | { field?: string; header?: string };
 		cache?: boolean | 'etag' | number | CachePolicy;
 		/** Methods whose cached responses are dropped when this one succeeds. */
 		invalidates?: string | string[];
@@ -555,7 +559,12 @@ declare namespace Reste {
 		interceptors?: Interceptors;
 
 		retry?: boolean | number | RetryPolicy;
-		idempotency?: { header?: string; methods?: string[]; generate?: () => string };
+		/**
+		 * Idempotency keys: the header they are sent in, or `field`, the request body field that carries them instead
+		 * (an object body; a GET or a string body still uses the header); the HTTP methods that always get one; the
+		 * generator.
+		 */
+		idempotency?: { header?: string; field?: string; methods?: string[]; generate?: () => string };
 		cache?: {
 			store?: CacheStore;
 			maxEntries?: number;

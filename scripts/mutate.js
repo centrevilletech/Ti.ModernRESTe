@@ -24,6 +24,11 @@ const MUTATIONS = [
 	['retry: a per-call retry makes the request repeatable', 'src/client.js', 'endpointRetry: ctx.endpoint.repeatable,', 'endpointRetry: ctx.endpoint.repeatable || ctx.options.retry !== undefined,'],
 	['retry: Retry-After ignored', 'src/retry.js', 'if (policy.retryAfter && error && error.retryAfter != null) {', 'if (false) {'],
 	['retry: a new idempotency key per attempt', 'src/client.js', 'ctx.attempt++;\n\t\ttry {', 'ctx.attempt++;\n\t\tif (ctx.idempotencyKey) {\n\t\t\tctx.idempotencyKey = state.keys.generate();\n\t\t}\n\t\ttry {'],
+	['idempotency: a key carried in the body is also sent as a header', 'src/client.js', 'if (ctx.idempotencyKey && !ctx.keyField) {', 'if (ctx.idempotencyKey) {'],
+	['idempotency: the key the caller put in the body is replaced', 'src/client.js', '} else if (own) {', '} else if (false) {'],
+	['idempotency: the body key goes into the caller\'s own object', 'src/client.js', 'ctx.body = Object.assign({}, ctx.body, { [field]: ctx.idempotencyKey });', 'ctx.body = Object.assign(ctx.body || {}, { [field]: ctx.idempotencyKey });'],
+	['idempotency: a body replaced by a hook loses the key', 'src/client.js', 'body = Object.assign({}, body, { [ctx.keyField]: ctx.idempotencyKey }); // a hook replaced the body', '// a hook replaced the body'],
+	['idempotency: a body that cannot take the key sends none', 'src/client.js', 'headers[endpoint.keyHeader || state.idempotency.header] = ctx.idempotencyKey; // a hook made it a string', '// a hook made it a string'],
 	['hooks: "retry" re-sends unsafe requests after any status', 'src/client.js', '|| state.authStatuses.indexOf(status) !== -1;', '|| true;'],
 	['hooks: fire once per request instead of once per event', 'src/client.js', 'if (!episode || episode.generation !== state.generation || (!episode.pending && ctx.sentSeq > episode.seq)) {', 'if (true) {'],
 
