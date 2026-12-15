@@ -12,7 +12,7 @@
  * or by hand:
  *
  *   const key = api.idempotency.key('checkout', body);
- *   api.createOrder({ body }, { idempotencyKey: key }).then(() => api.idempotency.done('checkout'));
+ *   api.createOrder({ body }, { idempotencyKey: key }).then(() => api.idempotency.done('checkout', key));
  *
  * A changed payload gets a new key. Keys live in memory only.
  */
@@ -39,9 +39,15 @@ function createKeys(generate) {
 			actions[action] = { fingerprint: print, key };
 			return key;
 		},
-		/** The action reached a final answer: the next one gets a new key. */
-		done(action) {
-			delete actions[action];
+		/**
+		 * The action reached a final answer: the next one gets a new key. With `key`, only while that is still the
+		 * action's key: a slow answer to an earlier payload must not release the key a newer payload is using.
+		 */
+		done(action, key) {
+			const current = actions[action];
+			if (current && (key === undefined || key === null || current.key === key)) {
+				delete actions[action];
+			}
 		},
 		/** A new key that belongs to no action. */
 		generate() {

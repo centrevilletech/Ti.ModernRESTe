@@ -39,6 +39,25 @@ function normalizeOverride(value, base) {
 	return policy;
 }
 
+/** A usable header or field name: a non-empty string. */
+function named(value) {
+	return typeof value === 'string' && value !== '';
+}
+
+/**
+ * Where a method's idempotency key goes, from its `idempotent`: a body field (`{ field }`), the header (null: a
+ * `{ header }` with no field), or undefined to follow `config.idempotency` (`true`, `{}`, an empty field name).
+ */
+function placement(idempotent) {
+	if (!isPlainObject(idempotent)) {
+		return undefined;
+	}
+	if (named(idempotent.field)) {
+		return idempotent.field;
+	}
+	return named(idempotent.header) ? null : undefined;
+}
+
 /** How many compiled URLs a method whose URL is a function keeps. */
 const MAX_VARIANTS = 32;
 
@@ -156,10 +175,12 @@ function Reste() {
 			retry,
 			repeatable: def.retry !== undefined && def.retry !== false, // the endpoint says repeating it is harmless
 			idempotent: isPlainObject(def.idempotent) ? true : def.idempotent,
-			// Where this method's key goes: `idempotent: { field }` puts it in the body, `{ header }` in that header;
-			// `true` (or no `idempotent`) follows the configuration (undefined: config.idempotency.field, else the header).
-			keyField: isPlainObject(def.idempotent) ? (typeof def.idempotent.field === 'string' && def.idempotent.field) || null : undefined,
-			keyHeader: isPlainObject(def.idempotent) && typeof def.idempotent.header === 'string' ? def.idempotent.header : null,
+			// Where this method's key goes: `idempotent: { field }` puts it in the body, `{ header }` alone in that
+			// header; anything else (`true`, `{}`, an empty name) follows the configuration (undefined).
+			keyField: placement(def.idempotent),
+			keyHeader: isPlainObject(def.idempotent) && named(def.idempotent.header) ? def.idempotent.header : null,
+			// When a named action's key is released: this method's rule, else the configuration's, else the default.
+			releaseKey: isFunction(def.releaseKey) ? def.releaseKey : null,
 			cache: normalizeCachePolicy(def.cache, null) ? normalizeCachePolicy(def.cache, state.cacheDefaults) : null,
 			invalidates: def.invalidates ? [].concat(def.invalidates) : null,
 			dedupe: def.dedupe,
@@ -314,8 +335,10 @@ function Reste() {
 		state.idempotency = {
 			header: (isObject(idempotency) && idempotency.header) || 'Idempotency-Key',
 			// The body field that carries the key instead of the header (an API that keys writes on `event_id`).
-			field: isObject(idempotency) && typeof idempotency.field === 'string' && idempotency.field ? idempotency.field : null,
-			methods: isObject(idempotency) && Array.isArray(idempotency.methods) ? idempotency.methods.map(m => String(m).toUpperCase()) : []
+			field: isObject(idempotency) && named(idempotency.field) ? idempotency.field : null,
+			methods: isObject(idempotency) && Array.isArray(idempotency.methods) ? idempotency.methods.map(m => String(m).toUpperCase()) : [],
+			// (response, error) -> true when a named action's key is to be released; null: the default rule.
+			releaseKey: isObject(idempotency) && isFunction(idempotency.releaseKey) ? idempotency.releaseKey : null
 		};
 		state.keys = createKeys(isObject(idempotency) && isFunction(idempotency.generate) ? idempotency.generate : uuid);
 
@@ -552,7 +575,7 @@ function Reste() {
 
 	reste.idempotency = {
 		key: (action, payload) => state.keys.key(action, payload),
-		done: action => state.keys.done(action),
+		done: (action, key) => state.keys.done(action, key),
 		generate: () => state.keys.generate(),
 		clear: () => state.keys.clear()
 	};

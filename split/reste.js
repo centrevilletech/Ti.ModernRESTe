@@ -728,6 +728,13 @@
 			}
 		}
 
+		/** Why a key that belongs in a body field goes in the header instead (logged once per instance and reason). */
+		const KEY_IN_HEADER = {
+			shape: 'a body that is not a plain object (or that has toJSON) cannot carry the idempotency key in "<field>"; it',
+			taken: '"<field>" holds a value that is not a key (only a non-empty string is one); it is sent as it is, and the idempotency key',
+			dropped: 'Titanium\'s Android HTTP client sends a DELETE without its body (methodOverride sends it as a POST); the idempotency key'
+		};
+
 		/** Titanium's Android HTTP client sends a DELETE without its body (verified on SDK 13.4.1); iOS sends it. */
 		function dropsBody(method) {
 			return method === 'DELETE' && typeof Ti !== 'undefined' && Boolean(Ti.Platform) && Ti.Platform.osname === 'android';
@@ -872,9 +879,13 @@
 				ctx.body = options.body !== undefined ? options.body : (params ? params.body : undefined);
 				ctx.timeout = options.timeout || endpoint.timeout || config.timeout || 10000;
 
-				const field = endpoint.idempotent === false ? null : keyField(ctx);
-				const own = field && isPlainObject(ctx.body) && ctx.body[field] != null && ctx.body[field] !== ''
-					? String(ctx.body[field]) : null;
+				// The key: the one passed with the call, else a key of the caller's own in the body field, else the named
+				// action's (the same while the same action asks for the same thing) or a new one, for a keyed method. A
+				// GET or a HEAD sends no body: its key is in the header, and a body it was given holds none.
+				const bodied = ctx.method !== 'GET' && ctx.method !== 'HEAD';
+				const field = !bodied ? null : endpoint.keyField !== undefined ? endpoint.keyField : state.idempotency.field;
+				const own = field && endpoint.idempotent !== false && carries(ctx.body) && has(ctx.body, field)
+					&& isKey(ctx.body[field]) ? ctx.body[field] : null;
 				if (options.idempotencyKey) {
 					ctx.idempotencyKey = options.idempotencyKey;
 				} else if (own) {
@@ -883,39 +894,79 @@
 					|| (endpoint.idempotent !== false && state.idempotency.methods.indexOf(ctx.method) !== -1)) {
 					if (options.action) {
 						ctx.action = options.action;
-						ctx.idempotencyKey = state.keys.key(options.action, ctx.body);
+						ctx.idempotencyKey = state.keys.key(options.action, { method: ctx.method, url: ctx.url, body: ctx.body });
 					} else {
 						ctx.idempotencyKey = state.keys.generate();
 					}
 				}
 				if (ctx.idempotencyKey && field) {
-					// Sent in the body: a copy, so the caller's object is never changed, and interceptors, hooks and the
-					// debug log see the body as it goes out. encodeBody() puts it back if a hook replaced the body.
-					ctx.keyField = field;
-					ctx.body = Object.assign({}, ctx.body, { [field]: ctx.idempotencyKey });
+					if (!carries(ctx.body)) {
+						keyInHeader(ctx, field, 'shape');
+					} else if (has(ctx.body, field) && !isKey(ctx.body[field])) {
+						keyInHeader(ctx, field, 'taken'); // the caller's own value, which is not a key: sent as it is
+					} else {
+						// Sent in the body: a copy, so the caller's object is never changed, and interceptors, hooks and the
+						// debug log see the body as it goes out. placeKey() keeps it there on every attempt.
+						ctx.keyField = field;
+						ctx.body = Object.assign({}, ctx.body, { [field]: ctx.idempotencyKey });
+					}
 				}
 			}
 
+			/** True when `body` can carry the key as a field: none yet, or a plain object that serialises as it is. */
+			function carries(body) {
+				return body === undefined || (isPlainObject(body) && !isFunction(body.toJSON));
+			}
+
+			/** Only a non-empty string is a key: any other value in the field is the caller's data, sent as it is. */
+			function isKey(value) {
+				return typeof value === 'string' && value !== '';
+			}
+
+			/** The key goes in the header instead of the body field: said once per instance and reason. */
+			function keyInHeader(ctx, field, reason) {
+				const warned = state.keyWarnings || (state.keyWarnings = Object.create(null));
+				if (warned[reason]) {
+					return;
+				}
+				warned[reason] = true;
+				const header = ctx.endpoint.keyHeader || state.idempotency.header;
+				logger().always(ctx.endpoint.name + ': ' + KEY_IN_HEADER[reason].replace('<field>', field) + ' is sent in the '
+					+ header + ' header.');
+			}
+
 			/**
-			 * The body field that carries this request's idempotency key, or null for the header: the method's
-			 * `idempotent: { field }`, else `config.idempotency.field`. A GET or HEAD has no body, and a body that is not
-			 * a plain object (a string, a blob) cannot take a field: those send the header.
+			 * Keeps a key that travels in the body there on this attempt: put back when a hook or an interceptor replaced
+			 * the body or changed the field. It goes in the header instead (the same key) when this attempt cannot carry
+			 * it in the body: the body is no longer a plain object, there is no body (the method became a GET or a HEAD),
+			 * or the platform drops it (Android's DELETE, unless methodOverride sends it as a POST).
 			 */
-			function keyField(ctx) {
-				const endpoint = ctx.endpoint;
-				const field = endpoint.keyField !== undefined ? endpoint.keyField : state.idempotency.field;
-				if (!field || ctx.method === 'GET' || ctx.method === 'HEAD') {
-					return null;
+			function placeKey(ctx) {
+				const field = ctx.keyField;
+				const key = ctx.idempotencyKey;
+				if (!field || !key) {
+					return;
 				}
-				if (ctx.body !== undefined && !isPlainObject(ctx.body)) {
-					if (!state.warnedKeyField) {
-						state.warnedKeyField = true;
-						logger().always(endpoint.name + ': a body that is not an object cannot carry the idempotency key in "'
-							+ field + '"; it is sent in the ' + (endpoint.keyHeader || state.idempotency.header) + ' header.');
-					}
-					return null;
+				const method = ctx.method;
+				const header = ctx.endpoint.keyHeader || state.idempotency.header;
+				if (method === 'GET' || method === 'HEAD') {
+					ctx.headers[header] = key;
+					return;
 				}
-				return field;
+				if (!carries(ctx.body)) {
+					ctx.headers[header] = key;
+					keyInHeader(ctx, field, 'shape');
+					return;
+				}
+				const body = has(ctx.body, field) && ctx.body[field] === key ? ctx.body : Object.assign({}, ctx.body, { [field]: key });
+				if (!dropsBody(method) || overrideHeader(ctx, body)) {
+					ctx.body = body; // kept: later attempts, their interceptors and the log see the key
+					return;
+				}
+				// The body would not reach the server: a body that held nothing but the key is not sent at all.
+				ctx.body = Object.keys(body).length === 1 ? undefined : body;
+				ctx.headers[header] = key;
+				keyInHeader(ctx, field, 'dropped');
 			}
 
 			function resolveHeaders(ctx) {
@@ -1126,6 +1177,7 @@
 
 			function dispatch(ctx) {
 				try {
+					placeKey(ctx);
 					if (ctx.attempt === 1 || ctx.redispatch) {
 						ctx.redispatch = false;
 						if (ctx.method === 'GET' && !ctx.endpoint.download) {
@@ -1261,26 +1313,17 @@
 			 * The header that carries the real method when this request has to travel as POST (`methodOverride`), or
 			 * null: where the platform's HTTP client would drop the body, or everywhere when the policy says `always`.
 			 */
-			function overrideHeader(ctx) {
+			function overrideHeader(ctx, body) {
 				const policy = ctx.endpoint.methodOverride;
 				if (!policy || policy.methods.indexOf(ctx.method) === -1) {
 					return null;
 				}
-				return policy.always || (dropsBody(ctx.method) && hasBody(ctx.body)) ? policy.header : null;
+				return policy.always || (dropsBody(ctx.method) && hasBody(body === undefined ? ctx.body : body)) ? policy.header : null;
 			}
 
 			function encodeBody(ctx, headers) {
 				const endpoint = ctx.endpoint;
 				let body = ctx.body;
-				if (ctx.keyField) {
-					if (body === undefined || isPlainObject(body)) {
-						if (!body || body[ctx.keyField] == null) {
-							body = Object.assign({}, body, { [ctx.keyField]: ctx.idempotencyKey }); // a hook replaced the body
-						}
-					} else {
-						headers[endpoint.keyHeader || state.idempotency.header] = ctx.idempotencyKey; // a hook made it a string
-					}
-				}
 				const typeKey = headerKey(headers, 'Content-Type');
 				const type = typeKey ? String(headers[typeKey]).toLowerCase() : '';
 				if (endpoint.multipart || (body !== undefined && hasBinary(body))) {
@@ -1629,9 +1672,7 @@
 						state.cache.invalidate(endpoint.invalidates[i]);
 					}
 				}
-				if (ctx.action) {
-					state.keys.done(ctx.action);
-				}
+				releaseKey(ctx, response, null);
 				const chain = interceptorsFor(ctx, 'response');
 				if (!chain) {
 					deliver(ctx, response.data, response, false);
@@ -1896,10 +1937,7 @@
 					ctx.reject(mapped);
 					return;
 				}
-				if (ctx.action && error.kind === 'http' && error.status < 500 && error.status !== 408 && error.status !== 409
-					&& error.status !== 425 && error.status !== 429) {
-					state.keys.done(ctx.action); // a definite answer: repeating the action is a new action
-				}
+				releaseKey(ctx, null, error);
 				const value = config.errorsAsObjects === false ? error.body : mapped;
 				const retry = () => execute(endpoint, ctx.params, ctx.options, ctx.onLoad, ctx.onError);
 				ctx.reject(mapped);
@@ -1923,6 +1961,37 @@
 						logger().always('unhandled error for ' + endpoint.name + ': ' + error.message
 							+ ' (pass an error callback, set config.onError, or use the returned promise)');
 					}
+				}
+			}
+
+			/**
+			 * The default rule for a named action's key: released by a success and by a definite refusal (a 4xx other than
+			 * 408, 409, 425 and 429), kept through everything else, so repeating the action reuses it.
+			 */
+			function definiteAnswer(response, error) {
+				return !error || (error.kind === 'http' && error.status < 500 && error.status !== 408 && error.status !== 409
+					&& error.status !== 425 && error.status !== 429);
+			}
+
+			/**
+			 * A named action got its answer: the method's `releaseKey(response, error)`, else the configuration's, else the
+			 * default rule says whether repeating it is a new action. Only the key this call used is released, so a slow
+			 * answer to an earlier payload leaves the key of a newer one alone. A rule that throws keeps the key.
+			 */
+			function releaseKey(ctx, response, error) {
+				if (!ctx.action) {
+					return;
+				}
+				const rule = ctx.endpoint.releaseKey || state.idempotency.releaseKey || definiteAnswer;
+				let release = false;
+				try {
+					release = Boolean(rule(response, error));
+				} catch (thrown) {
+					logger().always('releaseKey for ' + ctx.endpoint.name + ' threw: ' + (thrown && thrown.message ? thrown.message : thrown)
+						+ '; the key of "' + ctx.action + '" is kept');
+				}
+				if (release) {
+					state.keys.done(ctx.action, ctx.idempotencyKey);
 				}
 			}
 
@@ -2233,7 +2302,7 @@
 		 * or by hand:
 		 *
 		 *   const key = api.idempotency.key('checkout', body);
-		 *   api.createOrder({ body }, { idempotencyKey: key }).then(() => api.idempotency.done('checkout'));
+		 *   api.createOrder({ body }, { idempotencyKey: key }).then(() => api.idempotency.done('checkout', key));
 		 *
 		 * A changed payload gets a new key. Keys live in memory only.
 		 */
@@ -2260,9 +2329,15 @@
 					actions[action] = { fingerprint: print, key };
 					return key;
 				},
-				/** The action reached a final answer: the next one gets a new key. */
-				done(action) {
-					delete actions[action];
+				/**
+				 * The action reached a final answer: the next one gets a new key. With `key`, only while that is still the
+				 * action's key: a slow answer to an earlier payload must not release the key a newer payload is using.
+				 */
+				done(action, key) {
+					const current = actions[action];
+					if (current && (key === undefined || key === null || current.key === key)) {
+						delete actions[action];
+					}
 				},
 				/** A new key that belongs to no action. */
 				generate() {
@@ -2316,6 +2391,25 @@
 			const policy = Object.assign({}, OVERRIDE_DEFAULTS, base, isPlainObject(value) ? value : null);
 			policy.methods = [].concat(policy.methods || []).map(method => String(method).toUpperCase());
 			return policy;
+		}
+
+		/** A usable header or field name: a non-empty string. */
+		function named(value) {
+			return typeof value === 'string' && value !== '';
+		}
+
+		/**
+		 * Where a method's idempotency key goes, from its `idempotent`: a body field (`{ field }`), the header (null: a
+		 * `{ header }` with no field), or undefined to follow `config.idempotency` (`true`, `{}`, an empty field name).
+		 */
+		function placement(idempotent) {
+			if (!isPlainObject(idempotent)) {
+				return undefined;
+			}
+			if (named(idempotent.field)) {
+				return idempotent.field;
+			}
+			return named(idempotent.header) ? null : undefined;
 		}
 
 		/** How many compiled URLs a method whose URL is a function keeps. */
@@ -2435,10 +2529,12 @@
 					retry,
 					repeatable: def.retry !== undefined && def.retry !== false, // the endpoint says repeating it is harmless
 					idempotent: isPlainObject(def.idempotent) ? true : def.idempotent,
-					// Where this method's key goes: `idempotent: { field }` puts it in the body, `{ header }` in that header;
-					// `true` (or no `idempotent`) follows the configuration (undefined: config.idempotency.field, else the header).
-					keyField: isPlainObject(def.idempotent) ? (typeof def.idempotent.field === 'string' && def.idempotent.field) || null : undefined,
-					keyHeader: isPlainObject(def.idempotent) && typeof def.idempotent.header === 'string' ? def.idempotent.header : null,
+					// Where this method's key goes: `idempotent: { field }` puts it in the body, `{ header }` alone in that
+					// header; anything else (`true`, `{}`, an empty name) follows the configuration (undefined).
+					keyField: placement(def.idempotent),
+					keyHeader: isPlainObject(def.idempotent) && named(def.idempotent.header) ? def.idempotent.header : null,
+					// When a named action's key is released: this method's rule, else the configuration's, else the default.
+					releaseKey: isFunction(def.releaseKey) ? def.releaseKey : null,
 					cache: normalizeCachePolicy(def.cache, null) ? normalizeCachePolicy(def.cache, state.cacheDefaults) : null,
 					invalidates: def.invalidates ? [].concat(def.invalidates) : null,
 					dedupe: def.dedupe,
@@ -2593,8 +2689,10 @@
 				state.idempotency = {
 					header: (isObject(idempotency) && idempotency.header) || 'Idempotency-Key',
 					// The body field that carries the key instead of the header (an API that keys writes on `event_id`).
-					field: isObject(idempotency) && typeof idempotency.field === 'string' && idempotency.field ? idempotency.field : null,
-					methods: isObject(idempotency) && Array.isArray(idempotency.methods) ? idempotency.methods.map(m => String(m).toUpperCase()) : []
+					field: isObject(idempotency) && named(idempotency.field) ? idempotency.field : null,
+					methods: isObject(idempotency) && Array.isArray(idempotency.methods) ? idempotency.methods.map(m => String(m).toUpperCase()) : [],
+					// (response, error) -> true when a named action's key is to be released; null: the default rule.
+					releaseKey: isObject(idempotency) && isFunction(idempotency.releaseKey) ? idempotency.releaseKey : null
 				};
 				state.keys = createKeys(isObject(idempotency) && isFunction(idempotency.generate) ? idempotency.generate : uuid);
 
@@ -2831,7 +2929,7 @@
 
 			reste.idempotency = {
 				key: (action, payload) => state.keys.key(action, payload),
-				done: action => state.keys.done(action),
+				done: (action, key) => state.keys.done(action, key),
 				generate: () => state.keys.generate(),
 				clear: () => state.keys.clear()
 			};

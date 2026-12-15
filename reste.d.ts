@@ -8,6 +8,8 @@ declare namespace Reste {
 	type Headers = Record<string, HeaderValue>;
 	/** A path into a response body ('data', 'result.rows') or a function of it. */
 	type Path<T = any> = string | ((body: any, context?: any) => T);
+	/** true: the answer ends the named action, and the next call gets a new key. Gets (response, null) or (null, error). */
+	type ReleaseKey = (response: Response | null, error: ResteError | null) => boolean;
 
 	/** What a failed request rejects with (unless `mapError` turns it into something else). */
 	interface ResteError extends Error {
@@ -99,7 +101,7 @@ declare namespace Reste {
 		/** Cancels the request: it rejects with `kind: 'cancelled'`. Returns false when it was already over (or never sent). */
 		abort(reason?: any): boolean;
 		cancel(reason?: any): boolean;
-		/** The Idempotency-Key this call carries, or null. */
+		/** The idempotency key this call carries, in its header or in its body field (`idempotency.field`), or null. */
 		idempotencyKey: string | null;
 	}
 
@@ -318,8 +320,12 @@ declare namespace Reste {
 		 * repeat is sent again; it cannot make an unsafe one (a POST without an idempotency key) repeatable.
 		 */
 		retry?: boolean | number | RetryPolicy;
+		/** The idempotency key of this call: it wins over one in the body field. */
 		idempotencyKey?: string;
-		/** Names the user action: the same payload gets the same idempotency key until it succeeds. */
+		/**
+		 * Names the user action: the same method, URL and body get the same idempotency key until an answer releases
+		 * it (`releaseKey`; by default a success or a definite refusal).
+		 */
 		action?: string;
 		/** 'reload' skips the cached copy but refreshes it; 'no-store' bypasses the cache. */
 		cache?: 'reload' | 'no-store' | false;
@@ -395,9 +401,15 @@ declare namespace Reste {
 		/**
 		 * true: every call carries an idempotency key (and may therefore be retried), placed as `config.idempotency`
 		 * says. An object also says where this method's key goes: `{ field: 'event_id' }` in the request body under
-		 * that name, `{ header: 'X-Request-Key' }` in that header.
+		 * that top-level name, `{ header: 'X-Request-Key' }` in that header; with both, the header is used when the
+		 * body cannot carry the field.
 		 */
-		idempotent?: boolean | { field?: string; header?: string };
+		idempotent?: boolean | { field: string; header?: string } | { header: string };
+		/**
+		 * Whether this answer releases the key of a named action (`action`), so repeating it gets a new key. Called
+		 * with the response, or with null and the error. Wins over `config.idempotency.releaseKey`.
+		 */
+		releaseKey?: ReleaseKey;
 		cache?: boolean | 'etag' | number | CachePolicy;
 		/** Methods whose cached responses are dropped when this one succeeds. */
 		invalidates?: string | string[];
@@ -560,11 +572,12 @@ declare namespace Reste {
 
 		retry?: boolean | number | RetryPolicy;
 		/**
-		 * Idempotency keys: the header they are sent in, or `field`, the request body field that carries them instead
-		 * (an object body; a GET or a string body still uses the header); the HTTP methods that always get one; the
-		 * generator.
+		 * Idempotency keys: the header they are sent in, or `field`, the top-level property of the request body that
+		 * carries them instead (a plain object body; a GET, a HEAD, any other body, and an Android DELETE without
+		 * methodOverride use the header); the HTTP methods that always get one; the generator; `releaseKey`, whether
+		 * an answer releases a named action's key (default: a success, or a 4xx other than 408, 409, 425 and 429).
 		 */
-		idempotency?: { header?: string; field?: string; methods?: string[]; generate?: () => string };
+		idempotency?: { header?: string; field?: string; methods?: string[]; generate?: () => string; releaseKey?: ReleaseKey };
 		cache?: {
 			store?: CacheStore;
 			maxEntries?: number;
@@ -749,7 +762,8 @@ declare namespace Reste {
 		};
 		idempotency: {
 			key(action: string, payload?: any): string;
-			done(action: string): void;
+			/** The action is over: the next call gets a new key. With `key`, only while that is still its key. */
+			done(action: string, key?: string | null): void;
 			generate(): string;
 			clear(): void;
 		};

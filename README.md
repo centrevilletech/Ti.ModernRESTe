@@ -158,7 +158,7 @@ api.updateArticle({
 | `signal` | an abort signal: `api.createAbortController().signal` |
 | `retry` | `false`, `true`, a number of retries or a policy, for this call |
 | `idempotencyKey` | the key to send |
-| `action` | names the user action: the same payload keeps its key until it succeeds |
+| `action` | names the user action: the same request keeps its key until an answer releases it, see [Idempotency keys](#idempotency-keys) |
 | `cache` | `'reload'` (skip the cached copy, refresh it) or `'no-store'` (bypass); `force: true` is `'reload'` |
 | `dedupe` | share (or do not share) an identical GET that is in flight |
 | `fullResponse` | resolve with the response object instead of the data |
@@ -206,7 +206,7 @@ Callbacks receive `(data, response)`.
 | `authStatuses` | `[401]` | statuses after which a hook's `'retry'` may re-send any request |
 | `interceptors` | | `{ request, response, error }`, see [Interceptors](#interceptors) |
 | `retry` | off | `true` or a [policy](#retries) |
-| `idempotency` | | `{ header: 'Idempotency-Key', field, methods: ['POST'], generate }`; `field` sends the key in the request body, see [Keys in the body](#keys-in-the-body) |
+| `idempotency` | | `{ header: 'Idempotency-Key', field, methods: ['POST'], generate, releaseKey }`; `field` sends the key in the request body, see [Keys in the body](#keys-in-the-body); `releaseKey` decides when a named action gets a new key |
 | `cache` | | `{ store, maxEntries: 100, defaults, scope }`, see [Caching](#caching) |
 | `dedupe` | `false` | identical GETs in flight share one request |
 | `pagination` | | defaults for paginated methods |
@@ -257,6 +257,7 @@ Static members: `Reste.ResteError`, `Reste.createAbortController()`,
 | `encodeParams: false` | send path values as given |
 | `retry` | `true` or a policy: repeating this request is harmless whatever its verb; `false`: never retry it |
 | `idempotent` | every call carries an idempotency key; `{ field: 'event_id' }` or `{ header: 'X-Request-Key' }` also says where it goes |
+| `releaseKey` | `(response, error) => boolean` for this method's named actions, over `idempotency.releaseKey` |
 | `cache` | `true`, `'etag'`, a ttl in ms, or a policy |
 | `invalidates` | methods whose cached responses are dropped when this one succeeds |
 | `dedupe` | per method |
@@ -393,10 +394,29 @@ the server should see the same key again. Name the action:
 api.createOrder({ body: order }, { action: 'place-order' });
 ```
 
-The same action with the same payload keeps its key until it succeeds or the
-server gives a definite refusal (a 4xx other than 408, 409, 425, 429); a
-changed payload gets a new key. `api.idempotency.key(action, payload)` and
-`.done(action)` do the same by hand.
+The same action sending the same request (method, URL and body) keeps its key
+until an answer releases it: by default a success or a definite refusal (a 4xx
+other than 408, 409, 425, 429). A changed body, another path or another method
+gets a new key. Only the key the answered call used is released: when a slow
+answer to an earlier payload arrives after the action was repeated with a new
+one, the newer key stays.
+
+Which answers end an action is the server's contract. Say it once, or per
+method; the rule gets `(response, null)` after a success and `(null, error)`
+after a failure, and a rule that throws keeps the key (the log says so):
+
+```javascript
+idempotency: {
+    // here a 409 is final, and only the API's own refusals are
+    releaseKey: (response, error) => !error
+        || (error.kind === 'http' && [400, 403, 404, 409, 422].indexOf(error.status) !== -1
+            && Boolean(error.body && error.body.error))
+}
+{ name: 'cancelOrder', post: 'orders/<id>/cancel', idempotent: true, releaseKey: (response, error) => !error }
+```
+
+`api.idempotency.key(action, payload)` and `.done(action)` do the same by hand;
+`.done(action, key)` releases the action only while `key` is still its key.
 
 ### Keys in the body
 
@@ -412,20 +432,44 @@ idempotency: { field: 'event_id' }                                     // every 
 
 The key then goes into the body under that name and no header is sent.
 Retries and named actions reuse it exactly as they reuse a header key, and
-it is on the handle, the response and the error as before.
+it is on the handle, the response and the error as before. `field` is a
+top-level property name: `'meta.event_id'` is a field of that name, not a
+path.
 
-- A body that already holds the field keeps its value, and that value is the
-  call's key for every retry: a caller that makes its own ids keeps them,
-  and a write with one is repeatable even if its method is not keyed. The
-  `idempotencyKey` call option wins over both.
+- A non-empty string the caller already put in the field (an own property
+  of the body) is the call's key for every retry: a caller that makes its
+  own ids keeps them, and a write with one is repeatable even if its method
+  is not keyed. The `idempotencyKey` call option wins over both.
+- Any other value in the field (a number, a boolean, an object, `null`, an
+  empty string) is the caller's data: it is sent exactly as written, and
+  the call is keyed as if the field were absent. A keyed method then sends
+  its key in the header, since the field is taken (the log says so once); a
+  method that is not keyed sends none.
 - The caller's object is never changed: the key goes into a copy. A write
   without a body gets one that holds only the key; a form body
-  (`form: true`) carries it as a form field.
-- GET and HEAD keep the key in the header. So does a body that cannot take a
-  field (a string, a blob): the log says so once. A body that a `beforeSend`
-  hook or an interceptor replaces gets the key back.
-- `idempotent: false` makes no key, and a field the caller filled in is then
-  sent as plain data.
+  (`form: true`) carries it as a form field, and a multipart body (an object
+  holding a file) as a multipart field.
+- Only a plain object can carry the field. Any other body (a string, a blob,
+  an array, `null`, a class instance) and a plain object with a `toJSON`
+  method sends the key in the header instead: the log says so once, and
+  only for a call that has a key.
+- GET and HEAD keep the key in the header, and never take one from a body
+  they are given.
+- Nothing on the way out changes the key. A body that a `beforeSend` hook
+  or an interceptor replaces, or a field they change, gets the call's key
+  back on every attempt, and the interceptors of later attempts and the
+  verbose log see it there. When they make the body something that cannot
+  carry the field, or turn the call into a GET or a HEAD, the same key goes
+  in the header: the method's own (`idempotent: { field, header }`), else
+  `idempotency.header`.
+- Titanium's Android HTTP client sends a DELETE without its body. A keyed
+  DELETE on Android sends its key in the header instead, and the log says
+  so once; with [method override](#method-override) it goes as a POST and
+  the key stays in the body. A body that held only the key is then not sent.
+- `idempotent: false` makes no key and takes none from the body: a field
+  the caller filled in is sent as plain data. A key passed with the call
+  (`idempotencyKey`) still goes in the field.
+- `idempotent: {}`, or one with an empty `field`, follows the configuration.
 
 ## Caching
 

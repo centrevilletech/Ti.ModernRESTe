@@ -103,6 +103,30 @@ async function run(): Promise<void> {
 
 	api.config({ methodOverride: { header: 'X-HTTP-Method-Override', methods: ['DELETE'], always: false }, methods: [{ name: 'closeAccount', delete: 'account', methodOverride: true }] });
 
+	// Idempotency keys in the body, per method placement, and when a named action's key is released.
+	const kept = [408, 409, 425, 429];
+	loose.config({
+		idempotency: {
+			field: 'event_id',
+			releaseKey: (response, error) => response !== null || (error !== null && error.kind === 'http' && error.status < 500 && kept.indexOf(error.status) === -1)
+		},
+		methods: [
+			{ name: 'press', post: 'events', idempotent: { field: 'event_id' }, releaseKey: (response: Reste.Response | null) => Boolean(response && response.status === 201) },
+			{ name: 'pressWithHeader', post: 'events', idempotent: { field: 'event_id', header: 'X-Event-Key' } },
+			{ name: 'removeNote', delete: 'notes/<id>', idempotent: { header: 'X-Request-Key' } }
+		]
+	});
+	const press = loose.press({ body: { kind: 'press' } }, { action: 'press' });
+	const pressKey: string | null = press.idempotencyKey;
+	if (pressKey) {
+		loose.idempotency.done('press', pressKey);
+	}
+	loose.idempotency.done('press');
+	// @ts-expect-error a method's placement names a field or a header
+	api.config({ methods: [{ name: 'nowhere', post: 'x', idempotent: {} }] });
+	// @ts-expect-error releaseKey answers with a boolean
+	api.config({ idempotency: { releaseKey: () => 'yes' } });
+
 	const needed: boolean = api.preload().inspect().loaded.data;
 	console.log(needed);
 

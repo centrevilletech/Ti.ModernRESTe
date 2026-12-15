@@ -7,8 +7,26 @@
 - Idempotency keys in the request body: `idempotency: { field: 'event_id' }`
   for every keyed write, or `idempotent: { field }` / `idempotent: { header }`
   per method. Retries and named actions reuse the key as they do a header
-  key; a value the caller already put in the field becomes the call's key;
-  GET, HEAD and bodies that cannot take a field keep the header
+  key, and nothing on the way out (a hook, an interceptor) changes it; a
+  non-empty string the caller already put in the field becomes the call's
+  key, any other value is sent as written. GET, HEAD, a body that is not a
+  plain object (or has `toJSON`), and an Android DELETE without method
+  override send the key in the header, and the log says so once
+- `releaseKey(response, error)`, in `idempotency` and per method: whether an
+  answer ends a named action, so that repeating it gets a new key. The
+  default is the rule so far (a success, or a 4xx other than 408, 409, 425,
+  429); a rule that throws keeps the key
+- `api.idempotency.done(action, key)`: releases the action only while `key`
+  is still its key
+
+### Changed
+
+- A named action's key is fingerprinted over the method, the URL and the
+  body, not the body alone: the same action name on another path or with
+  another method gets its own key. An answer releases only the key its call
+  used, so a slow answer to an earlier payload no longer releases the key of
+  a newer one. `api.idempotency.key(action, payload)` still fingerprints the
+  payload it is given
 
 ## 2.0.0 — 2026-11-14
 
