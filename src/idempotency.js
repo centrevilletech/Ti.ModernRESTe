@@ -2,7 +2,10 @@
 
 const { isFunction, isBinary } = require('./util');
 
-/** How many named actions an instance remembers; past it, the one used longest ago is forgotten. */
+/**
+ * How many named actions an instance remembers; past it, the one used longest ago is forgotten, unless a call of
+ * it is still in flight.
+ */
 const MAX_ACTIONS = 1000;
 
 /**
@@ -22,11 +25,29 @@ const MAX_ACTIONS = 1000;
  * A changed payload gets a new key. Keys live in memory only, and of each action only a digest of its payload
  * is kept, never the payload.
  */
-function createKeys(generate) {
+function createKeys(generate, busy) {
 	const actions = new Map(); // action -> { print, key }, the one used longest ago first
 
+	/**
+	 * Past the bound, the actions used longest ago go, except `kept` (the one just used) and one whose call is
+	 * still in flight: repeating it while its first call is on its way must find the same key. While every one is
+	 * in flight, the store grows.
+	 */
+	function trim(kept) {
+		const flying = busy ? busy() : null;
+		const names = actions.keys();
+		for (let next = names.next(); actions.size > MAX_ACTIONS && !next.done; next = names.next()) {
+			if (next.value !== kept && !(flying && flying.has(next.value))) {
+				actions.delete(next.value);
+			}
+		}
+	}
+
 	return {
-		/** The key for `action` with this payload: the previous one while the payload is unchanged. */
+		/**
+		 * The key for `action` with this payload: the previous one while the payload is unchanged. A payload that
+		 * cannot be fingerprinted (a cycle, a BigInt) gets a new key every time and is not kept.
+		 */
 		key(action, payload) {
 			const name = String(action);
 			const print = fingerprint(payload);
@@ -37,9 +58,11 @@ function createKeys(generate) {
 				return current.key;
 			}
 			const key = generate();
-			actions.set(name, { print, key });
-			if (actions.size > MAX_ACTIONS) {
-				actions.delete(actions.keys().next().value);
+			if (print !== null) {
+				actions.set(name, { print, key });
+				if (actions.size > MAX_ACTIONS) {
+					trim(name);
+				}
 			}
 			return key;
 		},

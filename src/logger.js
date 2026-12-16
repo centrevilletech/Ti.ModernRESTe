@@ -128,7 +128,10 @@ function createLogger(config) {
 		return '[text, ' + body.length + ' characters]';
 	}
 
-	/** Replaces the values of sensitive query parameters in a URL, then applies `redact.url`. */
+	/**
+	 * Replaces the values of sensitive query parameters in a URL, then applies `redact.url`, which is told about the
+	 * request: `request` is that description, or a function that makes it (only when there is a hook to tell).
+	 */
 	function redactUrl(url, request) {
 		let out = String(url);
 		const mark = out.indexOf('?');
@@ -139,7 +142,7 @@ function createLogger(config) {
 		}
 		if (urlHook) {
 			try {
-				out = String(urlHook(out, request));
+				out = String(urlHook(out, isFunction(request) ? request() : request));
 			} catch (error) {
 				out = '[url]';
 			}

@@ -257,7 +257,7 @@ Static members: `Reste.ResteError`, `Reste.createAbortController()`,
 | `encodeParams: false` | send path values as given |
 | `retry` | `true` or a policy: repeating this request is harmless whatever its verb; `false`: never retry it |
 | `idempotent` | every call carries an idempotency key; `{ field: 'event_id' }` or `{ header: 'X-Request-Key' }` also says where it goes |
-| `releaseKey` | `(response, error) => boolean` for this method's named actions, over `idempotency.releaseKey` |
+| `releaseKey` | `(response, error, recovered) => boolean` for this method's named actions, over `idempotency.releaseKey` |
 | `cache` | `true`, `'etag'`, a ttl in ms, or a policy |
 | `invalidates` | methods whose cached responses are dropped when this one succeeds |
 | `dedupe` | per method |
@@ -394,6 +394,17 @@ caller or an interceptor added) is taken out, so a request carries one key. A
 header of that name passed with a call that has no key is sent as it is and
 does not make the call keyed; to pass a key, use the `idempotencyKey` option.
 
+An object that an interceptor or a hook has seen is never trusted again: the
+library copies it before it writes or reads the key. Every callback that is
+told about a request (interceptors, `beforePost` and `beforeSend`, status
+hooks, `mapError`, a cache `key` function, the log's `redact.url`) may keep
+its headers and body and change them at any time, and an interceptor may hand
+over objects that are frozen, shared with other calls, or hold a getter, a
+proxy or a `toJSON`. A keyed request still goes out with its own key, in
+copies that hold it as plain data, and nothing is written into the objects
+those callbacks hold, the content type included. Without interceptors and
+hooks nothing is copied again on the way out.
+
 When the *user* repeats an action (Retry after a timeout, the form unchanged),
 the server should see the same key again. Name the action:
 
@@ -417,8 +428,18 @@ by its path and size, not its content: a file changed in place to the same
 size is not noticed. A blob or a buffer held only in memory counts as the
 object itself: the same object again is the same request, another one is a
 new request whatever it holds. Of each action only a digest is kept, never
-the body. An instance remembers the 1000 actions used last (the one used
-longest ago is forgotten first); `api.inspect().actions` counts them.
+the body. An instance remembers the 1000 actions used last: the one used
+longest ago is forgotten first, but never one whose call is still in flight
+(while every one is, it remembers more). A payload that cannot be
+fingerprinted (a cycle, a BigInt) gets a new key every time and takes no
+place. `api.inspect().actions` counts them.
+
+The fingerprint is taken from the body as the call passed it, before any hook
+or interceptor runs, and the body goes on as a shallow copy: a nested object
+is the caller's own. A hook or an interceptor that changes what the payload
+means (in place, or in a nested object) sends a request the fingerprint does
+not describe, and repeating the action may then send another request under the
+same key. Do not combine such a hook with a named action.
 
 Which answers end an action is the server's contract. Say it once, or per
 method. The rule is asked once per call, with the outcome the caller gets:
@@ -429,8 +450,9 @@ and status hooks (before `mapError`); and `(null, null, { value })` when an
 error interceptor recovered the call with `{ resolve: value }`, which the
 default rule takes as a success. A callback that throws afterwards does not
 ask again; a call that is cancelled, dropped by a session reset or skipped by
-a hook is not asked about and keeps its key. A rule that throws keeps the key
-(the log says so):
+a hook is not asked about and keeps its key, and neither is a call that got no
+key (a `generate` that throws). A rule that throws keeps the key (the log says
+so):
 
 ```javascript
 idempotency: {
@@ -478,8 +500,9 @@ path.
   the call is keyed as if the field were absent. A keyed method then sends
   its key in the header, since the field is taken (the log says so once); a
   method that is not keyed sends none.
-- The caller's object is never changed: the body goes on as a copy. A write
-  without a body gets one that holds only the key; a form body
+- The caller's object is never changed: a keyed call's body goes on as a
+  copy, made once; a call without a key sends the caller's own object. A
+  write without a body gets one that holds only the key; a form body
   (`form: true`) carries it as a form field, and a multipart body (an object
   holding a file) as a multipart field.
 - Only a plain object can carry the field. Any other body (a string, a blob,
@@ -491,9 +514,11 @@ path.
 - Nothing on the way out changes the key. A body that a `beforeSend` hook
   or an interceptor replaces, or a field they change, gets the call's key
   back on every attempt, and the interceptors of later attempts and the
-  verbose log see it there. A body they hand over is copied with the key
-  written as plain data, so a getter, a property JSON leaves out or a proxy
-  cannot decide what is sent. When they make the body something that cannot
+  verbose log see it there. A body they were handed or hand over is copied
+  with the key written as plain data (see the rule under
+  [Idempotency keys](#idempotency-keys)), so neither a getter, a property
+  JSON leaves out, a proxy, a `toJSON` nor a change made later in place
+  decides what is sent. When they make the body something that cannot
   carry the field, or turn the call into a GET or a HEAD (in any case of
   letters), the same key goes in the header: the method's own
   (`idempotent: { field, header }`), else `idempotency.header`.
@@ -504,9 +529,10 @@ path.
   fields stay, and a body that held nothing else is not sent at all. With
   [method override](#method-override) the DELETE goes as a POST and the key
   stays in the body.
-- `idempotent: false` makes no key and takes none from the body: a field
-  the caller filled in is sent as plain data. A key passed with the call
-  (`idempotencyKey`) still goes in the field.
+- `idempotent: false` makes no key and takes none from the body: the body
+  is not read or copied, and a field the caller filled in is sent as plain
+  data. A key passed with the call (`idempotencyKey`) still goes in the
+  field.
 - At run time, `idempotent: {}`, or one with an empty `field`, follows the
   configuration; the TypeScript declarations accept only a named `field` or
   `header`.
@@ -1339,16 +1365,17 @@ The example app prints the same measurements on a device (`RESTE-BENCH` lines).
 Verified by running, not only by unit tests:
 
 - **Node**: `npm test` runs the suite against the sources, the built
-  `reste.js` and the two-file build: 959 tests each time. Many of them are the same test
+  `reste.js` and the two-file build: 972 tests each time. Many of them are the same test
   repeated on each Backbone version Alloy ships (0.9.2, 1.1.2, 1.3.3, 1.4.0,
-  1.6.0); there are 465 distinct tests. They cover the request pipeline on a
+  1.6.0); there are 478 distinct tests. They cover the request pipeline on a
   scripted HTTP client, models and collections, an integration suite over real
   sockets against `test/server/server.js`, and 62 scenarios from upstream's
   README run against upstream and this build side by side.
-- **Mutation check**: `npm run mutate` breaks 135 safety-relevant lines one at
+- **Mutation check**: `npm run mutate` breaks 151 safety-relevant lines one at
   a time (what may be retried, where an idempotency key goes and when it is
-  released, what a session reset drops, what the log prints, what the cache
-  keeps, what a page may drop from a list); every one makes a test fail.
+  released, what a hook or an interceptor may change, what a session reset
+  drops, what the log prints, what the cache keeps, what a page may drop from
+  a list); every one makes a test fail.
 - **Android**: Titanium SDK 13.4.1.GA, Alloy 3.0.1, Android 15 (API 35, x86_64
   container): the example app's 48 on-device checks pass.
 - **iOS**: Titanium SDK 13.4.1.GA, Alloy 3.0.1, iOS 27.0 simulator (iPhone 18

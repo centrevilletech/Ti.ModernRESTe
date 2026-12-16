@@ -754,16 +754,19 @@
 
 		/**
 		 * The URL with its query's parameters in order of name (parameters of one name keep their order): what a named
-		 * action's fingerprint sees, so that the order a query object was built in does not make a new key.
+		 * action's fingerprint sees, so that the order a query object was built in does not make a new key. A fragment
+		 * stays at the end, as withQuery() keeps it.
 		 */
 		function sortedQuery(url) {
-			const mark = url.indexOf('?');
+			const hash = url.indexOf('#');
+			const base = hash === -1 ? url : url.slice(0, hash);
+			const mark = base.indexOf('?');
 			if (mark === -1) {
 				return url;
 			}
-			const pairs = url.slice(mark + 1).split('&').map((pair, index) => ({ pair, index, name: pair.split('=')[0] }));
+			const pairs = base.slice(mark + 1).split('&').map((pair, index) => ({ pair, index, name: pair.split('=')[0] }));
 			pairs.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.index - b.index));
-			return url.slice(0, mark + 1) + pairs.map(item => item.pair).join('&');
+			return base.slice(0, mark + 1) + pairs.map(item => item.pair).join('&') + (hash === -1 ? '' : url.slice(hash));
 		}
 
 		/** Titanium's Android HTTP client sends a DELETE without its body (verified on SDK 13.4.1); iOS sends it. */
@@ -807,7 +810,8 @@
 					timeout: 0,
 					idempotencyKey: null,
 					keyField: null, // the body field that carries the key (null: the header)
-					keyBody: null, // the body made here to carry the key: the one body placeKey() trusts as it is
+					keyBody: null, // the body made here to carry the key, handed to nobody since: the one placeKey() trusts
+					ownHeaders: null, // the headers made here, handed to nobody since: the one object putKeyHeader() trusts
 					keyAsked: false, // whether the action's releaseKey rule has been asked: once per call
 					action: null,
 					generation: state.generation,
@@ -917,44 +921,53 @@
 				// GET or a HEAD sends no body: its key is in the header, and a body it was given holds none.
 				const bodied = ctx.method !== 'GET' && ctx.method !== 'HEAD';
 				const field = !bodied ? null : endpoint.keyField !== undefined ? endpoint.keyField : state.idempotency.field;
-				let value;
-				if (field && carries(ctx.body) && ctx.body !== undefined) {
-					// The caller's value in the field is read once, as JSON would send it (an own, enumerable property; a
-					// getter is called once; undefined is absent), into a copy that is what goes on: the value judged here is
-					// the value sent, and the caller's object is never changed.
-					value = fieldValue(ctx.body, field);
+				// A method that opted out does not look at the body at all, unless the call passed a key. Otherwise the
+				// caller's value in the field is read once, as JSON would send it (an own, enumerable property; a getter is
+				// called once; undefined is absent).
+				const plain = Boolean(field) && (endpoint.idempotent !== false || Boolean(options.idempotencyKey)) && carries(ctx.body);
+				const value = plain && ctx.body !== undefined ? fieldValue(ctx.body, field) : undefined;
+				const own = endpoint.idempotent !== false && isKey(value) ? value : null;
+				const made = !options.idempotencyKey && !own && (endpoint.idempotent === true
+					|| (endpoint.idempotent !== false && state.idempotency.methods.indexOf(ctx.method) !== -1));
+				if (plain && ctx.body !== undefined && (options.idempotencyKey || own || made)) {
+					// A keyed call goes on with a copy that holds the value judged here: the value judged is the value sent,
+					// and the caller's object is never changed. A call without a key sends the caller's body as it is.
 					ctx.body = rewrite(ctx.body, field, value, value === undefined);
 				}
-				const own = endpoint.idempotent !== false && isKey(value) ? value : null;
 				if (options.idempotencyKey) {
 					ctx.idempotencyKey = options.idempotencyKey;
 				} else if (own) {
 					ctx.idempotencyKey = own; // the caller made the event's key itself: it is the key of every retry
-				} else if (endpoint.idempotent === true
-					|| (endpoint.idempotent !== false && state.idempotency.methods.indexOf(ctx.method) !== -1)) {
+				} else if (made) {
 					if (options.action) {
-						ctx.action = options.action;
 						// What the action sends, as the wire sees it: a GET's or a HEAD's body is never sent, an absent body
-						// goes as an empty one, and the order of the query's parameters is not part of it.
+						// goes as an empty one, and the order of the query's parameters is not part of it. The body as the
+						// call passed it: hooks and interceptors have not run yet.
 						ctx.idempotencyKey = state.keys.key(options.action, {
 							method: ctx.method,
 							url: sortedQuery(ctx.url),
 							body: !bodied ? undefined : ctx.body === undefined ? EMPTY : ctx.body
 						});
+						ctx.action = options.action; // only a call that holds the action's key is asked about it
 					} else {
 						ctx.idempotencyKey = state.keys.generate();
 					}
 				}
 				if (ctx.idempotencyKey && field) {
-					if (!carries(ctx.body)) {
+					if (!plain) {
 						keyInHeader(ctx, field, 'shape');
 					} else if (value !== undefined && !isKey(value)) {
 						keyInHeader(ctx, field, 'taken'); // the caller's own value, which is not a key: sent as it is
 					} else {
-						// Sent in the body: a copy, so the caller's object is never changed, and interceptors, hooks and the
-						// debug log see the body as it goes out. placeKey() keeps it there on every attempt.
+						// Sent in the body: written into the copy made above (or into a body of its own when the call has
+						// none), so the caller's object is never changed, and interceptors, hooks and the debug log see the
+						// body as it goes out. placeKey() keeps it there on every attempt.
 						ctx.keyField = field;
-						ctx.body = ctx.keyBody = rewrite(ctx.body, field, ctx.idempotencyKey);
+						if (ctx.body === undefined) {
+							ctx.body = {};
+						}
+						setData(ctx.body, field, ctx.idempotencyKey);
+						ctx.keyBody = ctx.body;
 					}
 				}
 			}
@@ -971,7 +984,10 @@
 				return has(descriptor, 'value') ? descriptor.value : body[field];
 			}
 
-			/** True when `body` holds `key` in `field` as JSON will send it: an own, enumerable, plain data property. */
+			/**
+			 * True when `body` (a body or headers) holds `key` in `field` as JSON and the HTTP client will send it: an own,
+			 * enumerable, plain data property.
+			 */
 			function holdsKey(body, field, key) {
 				const descriptor = Object.getOwnPropertyDescriptor(body, field);
 				return Boolean(descriptor) && descriptor.enumerable === true && has(descriptor, 'value') && descriptor.value === key;
@@ -1041,6 +1057,14 @@
 			 * or a HEAD), or the platform drops it (Android's DELETE, unless methodOverride sends it as a POST; the key then
 			 * leaves the body). Otherwise in the body field, put back when a hook or an interceptor replaced the body or
 			 * changed the field.
+			 *
+			 * The rule: an object that an interceptor or a hook has seen is never trusted again; the key is written into a
+			 * copy of it. Code the library does not control may keep the headers and the body it was told about and change
+			 * them at any time, in place, through a getter, a proxy or a toJSON, now or on a later attempt. Only headers
+			 * and a body made here and handed to nobody since (ctx.ownHeaders, ctx.keyBody) are used as they are, and every
+			 * hand-out forgets them: describe(), the beforePost and beforeSend hooks, and a background refresh, which shares
+			 * its call's objects. Runs before the cache and the de-duplication on the first attempt, and again just before
+			 * every request goes out.
 			 */
 			function placeKey(ctx) {
 				const key = ctx.idempotencyKey;
@@ -1063,9 +1087,9 @@
 					keyInHeader(ctx, field, 'shape');
 					return;
 				}
-				// Only the body made here is trusted as it is, and only while its field still holds the key as plain data
-				// (an interceptor may have changed it in place): any other body is copied with the key written as data, so
-				// neither a getter nor a property JSON leaves out nor a proxy decides what is sent.
+				// Only the body made here and handed to nobody since is trusted as it is, and only while its field holds the
+				// key as plain data: any other body is copied with the key written as data, so neither a getter nor a
+				// property JSON leaves out nor a proxy nor a toJSON decides what is sent.
 				const body = ctx.body === ctx.keyBody && holdsKey(ctx.body, field, key) ? ctx.body : rewrite(ctx.body, field, key);
 				if (!dropsBody(method) || overrideHeader(ctx, body)) {
 					ctx.body = ctx.keyBody = body; // kept: later attempts, their interceptors and the log see the key
@@ -1081,15 +1105,19 @@
 
 			/**
 			 * The key in its header, once: put back when a hook or an interceptor changed or removed it, and any other
-			 * spelling of the header's name taken out. Headers an interceptor handed over are copied, never written into
-			 * (the object may be shared with other calls).
+			 * spelling of the header's name taken out. Only the headers object made here and handed to nobody since is used
+			 * as it is, and only while it holds the key as plain data in that one spelling. Any other is copied, never
+			 * written into (an interceptor's object may be shared with other calls, or frozen), and what is written after
+			 * this (the content type, the method override, a conditional header) goes into the copy.
 			 */
 			function putKeyHeader(ctx, name, key) {
-				if (!isObject(ctx.headers) || ctx.headers[name] !== key || otherSpellings(ctx.headers, name).length > 0) {
-					const headers = Object.assign({}, ctx.headers);
-					setKeyHeader(headers, name, key);
-					ctx.headers = headers;
+				const own = ctx.ownHeaders !== null && ctx.headers === ctx.ownHeaders;
+				if (own && holdsKey(ctx.headers, name, key) && otherSpellings(ctx.headers, name).length === 0) {
+					return;
 				}
+				const headers = Object.assign({}, ctx.headers);
+				setKeyHeader(headers, name, key);
+				ctx.headers = ctx.ownHeaders = headers;
 			}
 
 			function resolveHeaders(ctx) {
@@ -1143,8 +1171,13 @@
 				}
 			}
 
-			/** What interceptors, status hooks and the error mapper are told about a request. */
+			/**
+			 * What interceptors, status hooks, the error mapper and the other callbacks are told about a request. They may
+			 * keep its headers and its body and change them at any time: from here on neither is trusted (see placeKey()).
+			 */
 			function describe(ctx) {
+				ctx.ownHeaders = null;
+				ctx.keyBody = null;
 				return {
 					name: ctx.endpoint.name,
 					method: ctx.method,
@@ -1213,7 +1246,7 @@
 				}
 				ctx.attempt++;
 				try {
-					ctx.headers = resolveHeaders(ctx);
+					ctx.headers = ctx.ownHeaders = resolveHeaders(ctx);
 				} catch (error) {
 					abandon(ctx, toResteError(error));
 					return;
@@ -1278,12 +1311,15 @@
 						return;
 					}
 					try {
+						ctx.keyBody = null; // the hook may keep the body and change it at any time (see placeKey())
 						hook(ctx.body === undefined ? {} : ctx.body, (result) => {
 							if (dead(ctx)) {
 								return;
 							}
 							if (result && result.skip) {
-								// Upstream: the hook stopped the call and its value goes to the success callback.
+								// Upstream: the hook stopped the call and its value goes to the success callback. The call
+								// never went out: its action's rule is not asked, whatever a callback does next.
+								ctx.keyAsked = true;
 								deliver(ctx, result, null, true);
 								return;
 							}
@@ -1370,7 +1406,9 @@
 					// Stale-while-revalidate: answer now, refresh behind the caller's back.
 					const background = Object.assign({}, ctx, {
 						background: true, resolve: noop, reject: noop, onLoad: null, onError: null, unwatch: null,
-						deadlineTimer: null
+						deadlineTimer: null,
+						// It shares the call's headers and body, which the call's callbacks are told about next.
+						ownHeaders: null, keyBody: null
 					});
 					state.active.add(background);
 					succeed(ctx, cachedResponse(ctx, hit.entry, true));
@@ -1504,17 +1542,23 @@
 						}
 					}
 				}
-				return log.redactUrl(url, describe(ctx));
+				return log.redactUrl(url, () => describe(ctx)); // described only for a redact.url hook, which may keep it
 			}
 
 			function transmit(ctx) {
 				const endpoint = ctx.endpoint;
 				const config = state.config;
 				const options = ctx.options;
-				const headers = ctx.headers;
 				const method = ctx.method;
+				const log = logger();
+				// The log's redact.url hook, when there is one, is told about the request before the key is put in place for
+				// the wire: from then on nothing outside the library sees the request before it goes.
+				const loggedAs = log.enabled ? loggedUrl(ctx) : null;
+				let headers;
 				let request;
 				try {
+					placeKey(ctx);
+					headers = ctx.headers;
 					// A method this platform cannot send with its body goes out as POST and names itself in a header.
 					// Only the wire sees that: retries, hooks, the log and errors keep the method that was asked for.
 					const override = overrideHeader(ctx);
@@ -1567,9 +1611,8 @@
 					received(ctx, { status: 0, http: null, event: { error: 'The device is offline' }, elapsed: 0 });
 					return;
 				}
-				const log = logger();
 				if (log.enabled) {
-					const url = loggedUrl(ctx);
+					const url = loggedAs;
 					log.event('info', method + ' ' + url + (ctx.attempt > 1 ? ' (attempt ' + ctx.attempt + ')' : ''),
 						{ event: 'request', endpoint: endpoint.name, method, url, attempt: ctx.attempt });
 					if (log.verbose) {
@@ -2423,7 +2466,10 @@
 	"./idempotency": function (module, exports, require) {
 		const { isFunction, isBinary } = require('./util');
 
-		/** How many named actions an instance remembers; past it, the one used longest ago is forgotten. */
+		/**
+		 * How many named actions an instance remembers; past it, the one used longest ago is forgotten, unless a call of
+		 * it is still in flight.
+		 */
 		const MAX_ACTIONS = 1000;
 
 		/**
@@ -2443,11 +2489,29 @@
 		 * A changed payload gets a new key. Keys live in memory only, and of each action only a digest of its payload
 		 * is kept, never the payload.
 		 */
-		function createKeys(generate) {
+		function createKeys(generate, busy) {
 			const actions = new Map(); // action -> { print, key }, the one used longest ago first
 
+			/**
+			 * Past the bound, the actions used longest ago go, except `kept` (the one just used) and one whose call is
+			 * still in flight: repeating it while its first call is on its way must find the same key. While every one is
+			 * in flight, the store grows.
+			 */
+			function trim(kept) {
+				const flying = busy ? busy() : null;
+				const names = actions.keys();
+				for (let next = names.next(); actions.size > MAX_ACTIONS && !next.done; next = names.next()) {
+					if (next.value !== kept && !(flying && flying.has(next.value))) {
+						actions.delete(next.value);
+					}
+				}
+			}
+
 			return {
-				/** The key for `action` with this payload: the previous one while the payload is unchanged. */
+				/**
+				 * The key for `action` with this payload: the previous one while the payload is unchanged. A payload that
+				 * cannot be fingerprinted (a cycle, a BigInt) gets a new key every time and is not kept.
+				 */
 				key(action, payload) {
 					const name = String(action);
 					const print = fingerprint(payload);
@@ -2458,9 +2522,11 @@
 						return current.key;
 					}
 					const key = generate();
-					actions.set(name, { print, key });
-					if (actions.size > MAX_ACTIONS) {
-						actions.delete(actions.keys().next().value);
+					if (print !== null) {
+						actions.set(name, { print, key });
+						if (actions.size > MAX_ACTIONS) {
+							trim(name);
+						}
 					}
 					return key;
 				},
@@ -2799,7 +2865,7 @@
 				authStatuses: [401],
 				methodOverride: null,
 				cache: createCache({}),
-				keys: createKeys(uuid),
+				keys: null, // set below: the store of named actions
 				interceptors: { request: [], response: [], error: [] },
 				inflight: new Map(),
 				active: new Set(),
@@ -2815,6 +2881,17 @@
 				endpointOf: null,
 				retryFor: null
 			};
+			/** The named actions with a call in flight: the store never forgets one of them (see createKeys). */
+			const flying = () => {
+				const names = new Set();
+				state.active.forEach((ctx) => {
+					if (ctx.action) {
+						names.add(String(ctx.action));
+					}
+				});
+				return names;
+			};
+			state.keys = createKeys(uuid, flying);
 			const records = new Map(); // method name -> { def, endpoint }
 			const adhoc = typeof WeakMap === 'function' ? new WeakMap() : null;
 			const pipeline = createPipeline(state);
@@ -3063,7 +3140,7 @@
 					// (response, error) -> true when a named action's key is to be released; null: the default rule.
 					releaseKey: isObject(idempotency) && isFunction(idempotency.releaseKey) ? idempotency.releaseKey : null
 				};
-				state.keys = createKeys(isObject(idempotency) && isFunction(idempotency.generate) ? idempotency.generate : uuid);
+				state.keys = createKeys(isObject(idempotency) && isFunction(idempotency.generate) ? idempotency.generate : uuid, flying);
 
 				const cache = isObject(config.cache) ? config.cache : {};
 				state.cacheDefaults = normalizeCachePolicy(isObject(cache.defaults) ? cache.defaults : true, null);
@@ -4002,7 +4079,10 @@
 				return '[text, ' + body.length + ' characters]';
 			}
 
-			/** Replaces the values of sensitive query parameters in a URL, then applies `redact.url`. */
+			/**
+			 * Replaces the values of sensitive query parameters in a URL, then applies `redact.url`, which is told about the
+			 * request: `request` is that description, or a function that makes it (only when there is a hook to tell).
+			 */
 			function redactUrl(url, request) {
 				let out = String(url);
 				const mark = out.indexOf('?');
@@ -4013,7 +4093,7 @@
 				}
 				if (urlHook) {
 					try {
-						out = String(urlHook(out, request));
+						out = String(urlHook(out, isFunction(request) ? request() : request));
 					} catch (error) {
 						out = '[url]';
 					}

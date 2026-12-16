@@ -79,7 +79,7 @@ function Reste() {
 		authStatuses: [401],
 		methodOverride: null,
 		cache: createCache({}),
-		keys: createKeys(uuid),
+		keys: null, // set below: the store of named actions
 		interceptors: { request: [], response: [], error: [] },
 		inflight: new Map(),
 		active: new Set(),
@@ -95,6 +95,17 @@ function Reste() {
 		endpointOf: null,
 		retryFor: null
 	};
+	/** The named actions with a call in flight: the store never forgets one of them (see createKeys). */
+	const flying = () => {
+		const names = new Set();
+		state.active.forEach((ctx) => {
+			if (ctx.action) {
+				names.add(String(ctx.action));
+			}
+		});
+		return names;
+	};
+	state.keys = createKeys(uuid, flying);
 	const records = new Map(); // method name -> { def, endpoint }
 	const adhoc = typeof WeakMap === 'function' ? new WeakMap() : null;
 	const pipeline = createPipeline(state);
@@ -343,7 +354,7 @@ function Reste() {
 			// (response, error) -> true when a named action's key is to be released; null: the default rule.
 			releaseKey: isObject(idempotency) && isFunction(idempotency.releaseKey) ? idempotency.releaseKey : null
 		};
-		state.keys = createKeys(isObject(idempotency) && isFunction(idempotency.generate) ? idempotency.generate : uuid);
+		state.keys = createKeys(isObject(idempotency) && isFunction(idempotency.generate) ? idempotency.generate : uuid, flying);
 
 		const cache = isObject(config.cache) ? config.cache : {};
 		state.cacheDefaults = normalizeCachePolicy(isObject(cache.defaults) ? cache.defaults : true, null);

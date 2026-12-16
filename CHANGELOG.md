@@ -8,20 +8,23 @@
   for every keyed write, or `idempotent: { field }` / `idempotent: { header }`
   per method. Retries and named actions reuse the key as they do a header
   key, and nothing on the way out (a hook, an interceptor, a getter, a
-  property JSON leaves out, a proxy) changes it; the field is read once, as
-  JSON sends it (`undefined` is absent). A non-empty string the caller
-  already put in the field becomes the call's key, any other value is sent
-  as written. GET, HEAD, a body that is not a plain object (or has
-  `toJSON`), and an Android DELETE without method override send the key in
-  the header (an Android DELETE then without the field in its body), and the
-  log says so once per configuration
+  property JSON leaves out, a proxy, a `toJSON`) changes it; the field is
+  read once, as JSON sends it (`undefined` is absent). A keyed call's body
+  goes on as one copy; a call without a key sends the caller's own object,
+  and a method that opted out (`idempotent: false`) does not read it at all.
+  A non-empty string the caller already put in the field becomes the call's
+  key, any other value is sent as written. GET, HEAD, a body that is not a
+  plain object (or has `toJSON`), and an Android DELETE without method
+  override send the key in the header (an Android DELETE then without the
+  field in its body), and the log says so once per configuration
 - `releaseKey(response, error, recovered)`, in `idempotency` and per method:
   whether an answer ends a named action, so that repeating it gets a new
   key. Asked once per call, with the outcome the caller gets: after the
   response interceptors, after the error interceptors and status hooks, or
-  with the value an error interceptor recovered with. The default is the
-  rule so far (a success, or a 4xx other than 408, 409, 425, 429), and a
-  recovered call counts as a success; a rule that throws keeps the key
+  with the value an error interceptor recovered with; never for a call that
+  got no key or that a hook skipped. The default is the rule so far (a
+  success, or a 4xx other than 408, 409, 425, 429), and a recovered call
+  counts as a success; a rule that throws keeps the key
 - `api.idempotency.done(action, key)`: releases the action only while `key`
   is still its key; `null` releases nothing
 - `api.inspect().actions`: how many named actions hold a key
@@ -37,12 +40,23 @@
 - The fingerprint is of a canonical form: the order of object keys and of
   query parameters no longer makes a new key, nor does an absent body
   against an empty one. Only a digest is kept, not the payload, and an
-  instance remembers the 1000 actions used last. A file counts by its path
-  and size, a blob or a buffer held in memory by the object itself
+  instance remembers the 1000 actions used last, never forgetting one whose
+  call is in flight; a payload that cannot be fingerprinted (a cycle, a
+  BigInt) gets a new key each time and is not kept. A file counts by its
+  path and size, a blob or a buffer held in memory by the object itself.
+  The fingerprint is of the body as the call passed it, before hooks and
+  interceptors
 - A key in the header is protected like one in the body: a request
   interceptor that changes or removes it gets the call's key put back, and a
   header of the same name in another case is taken out (2.0.0 sent both).
   A key header passed with a call that has no key is still sent as it is
+- On a keyed call, an object that an interceptor or a hook has seen is never
+  trusted again: headers and a body that a request interceptor, a
+  `beforePost` or `beforeSend` hook, a status hook, `mapError`, a cache key
+  function or the log's `redact.url` was told about are copied before the
+  key is written or read, so the content type and the key go into a copy of
+  headers an interceptor handed over (2.0.0 wrote the content type into
+  them)
 - A named action's key is released or kept by the outcome its caller gets:
   a 200 that a response interceptor refuses no longer releases it, and a
   failure an error interceptor recovers now does

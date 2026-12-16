@@ -44,7 +44,7 @@ const MUTATIONS = [
 	['idempotency: an inherited property is the caller\'s (review 2, minor 7)', 'src/client.js', "\t\tconst descriptor = Object.getOwnPropertyDescriptor(body, field);\n\t\tif (!descriptor || !descriptor.enumerable) {\n\t\t\treturn undefined;\n\t\t}\n\t\treturn has(descriptor, 'value') ? descriptor.value : body[field];", '\t\treturn body[field];'],
 	['idempotency: a value that is not a key is overwritten', 'src/client.js', '} else if (value !== undefined && !isKey(value)) {', '} else if (false) {'],
 	['idempotency: a key passed to a method that is not idempotent goes in the header', 'src/client.js', 'const field = !bodied ? null :', 'const field = !bodied || endpoint.idempotent === false ? null :'],
-	['idempotency: a call with no key warns about the body', 'src/client.js', 'if (ctx.idempotencyKey && field) {\n\t\t\tif (!carries(ctx.body)) {', 'if (field) {\n\t\t\tif (!carries(ctx.body)) {'],
+	['idempotency: a call with no key warns about the body', 'src/client.js', 'if (ctx.idempotencyKey && field) {\n\t\t\tif (!plain) {', 'if (field) {\n\t\t\tif (!plain) {'],
 	['idempotency: the default rule releases a 409', 'src/client.js', '&& error.status !== 409\n', '\n'],
 	['idempotency: idempotent: {} switches the method to the header', 'src/index.js', 'return named(idempotent.header) ? null : undefined;', 'return null;'],
 	['idempotency: a body action is not released by a 422 (review break 6)', 'src/client.js', 'if (!ctx.action || ctx.keyAsked || ctx.background) {', 'if (!ctx.action || ctx.keyAsked || ctx.background || ctx.keyField) {'],
@@ -54,8 +54,8 @@ const MUTATIONS = [
 	['idempotency: the configuration\'s releaseKey is ignored', 'src/client.js', 'const rule = ctx.endpoint.releaseKey || state.idempotency.releaseKey || definiteAnswer;', 'const rule = ctx.endpoint.releaseKey || definiteAnswer;'],
 	['idempotency: a releaseKey that throws releases the key', 'src/client.js', "} catch (thrown) {\n\t\t\tlogger().always('releaseKey for '", "} catch (thrown) {\n\t\t\trelease = true;\n\t\t\tlogger().always('releaseKey for '"],
 	// ---- review 2: what the field holds is read once, as JSON sends it
-	['idempotency: a field JSON leaves out is trusted to carry the key (review 2, major 1a)', 'src/client.js', '&& descriptor.enumerable === true && has(descriptor', '&& has(descriptor'],
-	['idempotency: a getter that gave the key once is trusted (review 2, major 1b)', 'src/client.js', "descriptor.enumerable === true && has(descriptor, 'value') && descriptor.value === key", 'descriptor.enumerable === true && body[field] === key'],
+	['idempotency: a body handed over whose field JSON leaves out is trusted (review 2, major 1a)', 'src/client.js', 'const body = ctx.body === ctx.keyBody && holdsKey(ctx.body, field, key) ? ctx.body :', 'const body = isObject(ctx.body) && has(Object.getOwnPropertyDescriptor(ctx.body, field) || {}, \'value\') && ctx.body[field] === key ? ctx.body :'],
+	['idempotency: a body handed over whose field is a getter that gave the key once is trusted (review 2, major 1b)', 'src/client.js', 'const body = ctx.body === ctx.keyBody && holdsKey(ctx.body, field, key) ? ctx.body :', 'const body = isObject(ctx.body) && ctx.body[field] === key ? ctx.body :'],
 	['idempotency: a body handed over is trusted without a copy, a proxy included', 'src/client.js', 'const body = ctx.body === ctx.keyBody && holdsKey(', 'const body = holdsKey('],
 	['idempotency: the caller\'s field is read again after it was judged (review 2, major 1c)', 'src/client.js', '\t\t\tctx.body = rewrite(ctx.body, field, value, value === undefined);\n', ''],
 	['idempotency: a field JSON leaves out is the caller\'s key', 'src/client.js', 'if (!descriptor || !descriptor.enumerable) {\n\t\t\treturn undefined;', 'if (!descriptor) {\n\t\t\treturn undefined;'],
@@ -67,9 +67,23 @@ const MUTATIONS = [
 	// ---- review 2: a key in the header is protected like one in the body
 	['idempotency: an interceptor can change or remove a key in the header (review 2, major 4)', 'src/client.js', 'if (!field) {\n\t\t\tputKeyHeader(ctx, header, key);\n\t\t\treturn;\n\t\t}', 'if (!field) {\n\t\t\treturn;\n\t\t}'],
 	['idempotency: another spelling of the key header is sent beside it (review 2, major 4)', 'src/client.js', 'otherSpellings(headers, name).forEach((other) => {\n\t\tdelete headers[other];\n\t});', ''],
-	['idempotency: a key header in another spelling is not noticed when the key is put back', 'src/client.js', 'ctx.headers[name] !== key || otherSpellings(ctx.headers, name).length > 0', 'ctx.headers[name] !== key'],
-	['idempotency: the key is written into headers an interceptor handed over', 'src/client.js', 'const headers = Object.assign({}, ctx.headers);\n\t\t\tsetKeyHeader(', 'const headers = ctx.headers || {};\n\t\t\tsetKeyHeader('],
+	['idempotency: the key is written into headers an interceptor handed over', 'src/client.js', 'const headers = Object.assign({}, ctx.headers);\n\t\tsetKeyHeader(', 'const headers = ctx.headers || {};\n\t\tsetKeyHeader('],
 	['idempotency: the key header moves to the end when it replaces one of the same spelling', 'src/client.js', 'other !== name && other.toLowerCase() === wanted', 'other.toLowerCase() === wanted'],
+	// ---- review 3: an object an interceptor or a hook has seen is never trusted again
+	['idempotency: headers an interceptor or a hook was told about are trusted (review 3, major 1)', 'src/client.js', '\t\tctx.ownHeaders = null;\n\t\tctx.keyBody = null;\n\t\treturn {', '\t\tctx.keyBody = null;\n\t\treturn {'],
+	['idempotency: a body an interceptor or a status hook was told about is trusted (review 3, major 2)', 'src/client.js', '\t\tctx.ownHeaders = null;\n\t\tctx.keyBody = null;\n\t\treturn {', '\t\tctx.ownHeaders = null;\n\t\treturn {'],
+	['idempotency: a body a beforePost or beforeSend hook was handed is trusted (review 3, major 2)', 'src/client.js', '\t\t\t\tctx.keyBody = null; // the hook may keep the body', '\t\t\t\t// the hook may keep the body'],
+	['idempotency: headers an interceptor handed over are trusted when they hold the key (review 3, major 1)', 'src/client.js', 'const own = ctx.ownHeaders !== null && ctx.headers === ctx.ownHeaders;', 'const own = true;'],
+	['idempotency: no headers from an interceptor count as the library\'s own', 'src/client.js', 'const own = ctx.ownHeaders !== null && ctx.headers === ctx.ownHeaders;', 'const own = ctx.headers === ctx.ownHeaders;'],
+	['idempotency: a refresh behind a stale answer trusts what its call hands out', 'src/client.js', 'ownHeaders: null, keyBody: null\n', 'ownHeaders: ctx.ownHeaders, keyBody: ctx.keyBody\n'],
+	['idempotency: the key is not put back after the last hand-out before the wire', 'src/client.js', '\t\t\tplaceKey(ctx);\n\t\t\theaders = ctx.headers;', '\t\t\theaders = ctx.headers;'],
+	['idempotency: the log\'s URL hook is told about the request after the key is in place', 'src/client.js', 'const url = loggedAs;', 'const url = loggedUrl(ctx);'],
+	// ---- review 3: minors
+	['idempotency: a call whose key could not be made is asked about (review 3, minor 3)', 'src/client.js', '\t\t\t\tctx.idempotencyKey = state.keys.key(options.action, {', '\t\t\t\tctx.action = options.action;\n\t\t\t\tctx.idempotencyKey = state.keys.key(options.action, {'],
+	['idempotency: a call a hook skipped is asked about when a callback throws (review 3, minor 3)', 'src/client.js', '\t\t\t\t\t\tctx.keyAsked = true;\n\t\t\t\t\t\tdeliver(ctx, result, null, true);', '\t\t\t\t\t\tdeliver(ctx, result, null, true);'],
+	['idempotency: a method that opted out reads the body field (review 3, minor 4)', 'src/client.js', '(endpoint.idempotent !== false || Boolean(options.idempotencyKey)) && carries(ctx.body);', 'carries(ctx.body);'],
+	['idempotency: a call without a key sends a copy of its body (review 3, minor 4)', 'src/client.js', 'if (plain && ctx.body !== undefined && (options.idempotencyKey || own || made)) {', 'if (plain && ctx.body !== undefined) {'],
+	['idempotency: a fragment is sorted in with the last parameter (review 3, minor 5)', 'src/client.js', "const hash = url.indexOf('#');\n\tconst base = hash === -1 ? url : url.slice(0, hash);", 'const hash = -1;\n\tconst base = url;'],
 	// ---- review 2: the store of named actions
 	['idempotency: done(action, null) releases the action (review 2, minor 5)', 'src/idempotency.js', 'if (current && (key === undefined || current.key === key)) {', 'if (current && (key == null || current.key === key)) {'],
 	['idempotency: the fingerprint follows the order of the keys (review 2, minor 6)', 'src/idempotency.js', 'const names = Object.keys(value).sort();', 'const names = Object.keys(value);'],
@@ -82,6 +96,10 @@ const MUTATIONS = [
 	['idempotency: a file is counted without its path', 'src/idempotency.js', "mark += 'p\"' + path.length + ':' + path;", "mark += 'p';"],
 	['idempotency: a file is counted without its size', 'src/idempotency.js', "(typeof size === 'number' ? 'n' + size + ';' : 'z')", "'z'"],
 	['idempotency: inspect() does not count the actions', 'src/index.js', 'actions: state.keys.size,', 'actions: 0,'],
+	['idempotency: a payload that cannot be fingerprinted takes a place (review 3, minor 6)', 'src/idempotency.js', 'if (print !== null) {\n\t\t\t\tactions.set(name, { print, key });', 'if (true) {\n\t\t\t\tactions.set(name, { print, key });'],
+	['idempotency: an action whose call is in flight is forgotten (review 3, minor 6)', 'src/idempotency.js', 'if (next.value !== kept && !(flying && flying.has(next.value))) {', 'if (next.value !== kept) {'],
+	['idempotency: the action just used is forgotten while the others are in flight', 'src/idempotency.js', 'if (next.value !== kept && !(flying && flying.has(next.value))) {', 'if (!(flying && flying.has(next.value))) {'],
+	['idempotency: the store is not told which actions are in flight', 'src/index.js', ': uuid, flying);', ': uuid);'],
 	// ---- review 2: nits
 	['idempotency: an Android DELETE keeps the key in its body as well as in the header', 'src/client.js', 'const rest = rewrite(body, field, null, true);', 'const rest = body;'],
 	['requests: a method an interceptor writes in lower case is compared as it is', 'src/client.js', "ctx.method = typeof request.method === 'string' ? request.method.toUpperCase() : request.method;", 'ctx.method = request.method;'],
@@ -104,7 +122,7 @@ const MUTATIONS = [
 	['session: reset keeps the collections\' paging', 'src/sync.js', 'if (meta.pager) {\n\t\t\t\t\tmeta.pager.reset();\n\t\t\t\t}', ''],
 
 	// ---- a call never throws
-	['a throwing header function escapes', 'src/client.js', 'try {\n\t\t\tctx.headers = resolveHeaders(ctx);\n\t\t} catch (error) {\n\t\t\tabandon(ctx, toResteError(error));\n\t\t\treturn;\n\t\t}', 'ctx.headers = resolveHeaders(ctx);'],
+	['a throwing header function escapes', 'src/client.js', 'try {\n\t\t\tctx.headers = ctx.ownHeaders = resolveHeaders(ctx);\n\t\t} catch (error) {\n\t\t\tabandon(ctx, toResteError(error));\n\t\t\treturn;\n\t\t}', 'ctx.headers = ctx.ownHeaders = resolveHeaders(ctx);'],
 	['a failure before sending does not reach callers that share the request', 'src/client.js', 'if (ctx.shared) {\n\t\t\t\tsettle(ctx, { error, status: 0, http: null, body: undefined });\n\t\t\t} else {\n\t\t\t\tfailed(ctx, error);\n\t\t\t}', 'failed(ctx, error);'],
 
 	['errors: a cancelled request rejects without the app\'s mapper', 'src/client.js', 'ctx.handle.catch(noop);\n\t\t\tctx.reject(mapped);', 'ctx.handle.catch(noop);\n\t\t\tctx.reject(error);'],

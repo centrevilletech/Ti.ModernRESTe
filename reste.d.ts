@@ -329,7 +329,8 @@ declare namespace Reste {
 		idempotencyKey?: string;
 		/**
 		 * Names the user action: the same method, URL and body get the same idempotency key until an answer releases
-		 * it (`releaseKey`; by default a success or a definite refusal).
+		 * it (`releaseKey`; by default a success or a definite refusal). The body counts as the call passes it, before
+		 * hooks and interceptors run: do not combine a named action with a hook that changes what the payload means.
 		 */
 		action?: string;
 		/** 'reload' skips the cached copy but refreshes it; 'no-store' bypasses the cache. */
@@ -412,7 +413,8 @@ declare namespace Reste {
 		idempotent?: boolean | { field: string; header?: string } | { header: string };
 		/**
 		 * Whether this answer releases the key of a named action (`action`), so repeating it gets a new key. Called
-		 * with the response, or with null and the error. Wins over `config.idempotency.releaseKey`.
+		 * with the response; with null and the error; or with null, null and the value an error interceptor recovered
+		 * the call with. Wins over `config.idempotency.releaseKey`.
 		 */
 		releaseKey?: ReleaseKey;
 		cache?: boolean | 'etag' | number | CachePolicy;
