@@ -1,6 +1,6 @@
 {
   "name": "@centrevilletech/reste",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "A REST / API helper for Titanium with Alloy models and collections. A maintained fork of RESTe by Jason Kneen: promises, retries, caching, pagination, uploads, scoped sync.",
   "main": "reste.js",
   "types": "reste.d.ts",

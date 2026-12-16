@@ -11,7 +11,7 @@ const { createPipeline } = require('./client');
 const { replaceAttributes } = require('./attributes');
 const { isFunction, isObject, isPlainObject, has, uuid } = require('./util');
 
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 
 /** The members upstream 1.x defined on an instance: a method may not take one of these names. */
 const RESERVED = Object.create(null);

@@ -100,7 +100,7 @@ Copy [`reste.js`](https://github.com/centrevilletech/Ti.ModernRESTe/blob/HEAD/re
 `app/lib`:
 
 ```bash
-cd app/lib && npm install github:centrevilletech/Ti.ModernRESTe#v2.0.0
+cd app/lib && npm install github:centrevilletech/Ti.ModernRESTe#v2.1.0
 ```
 
 ```javascript

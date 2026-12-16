@@ -1,5 +1,5 @@
 /*!
- * RESTe 2.0.0
+ * RESTe 2.1.0
  * A JavaScript REST / API helper for Titanium with Alloy Models/Collections support.
  *
  * Copyright Jason Kneen
