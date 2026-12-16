@@ -645,3 +645,395 @@ describe('when a named action\'s key is released', () => {
 		assert.notEqual(api.idempotency.key('pay', { amount: 5 }), key);
 	});
 });
+
+describe('idempotency keys: what a body field holds is read once, as JSON sends it', () => {
+	const retryOnce = { retries: 1, baseDelay: 1, jitter: 0 };
+
+	it('go out in the body when a hook or an interceptor hands over a body whose field JSON leaves out', async () => {
+		const hide = (body, key) => Object.defineProperty(Object.assign({}, body), 'event_id', { value: key, enumerable: false });
+		const { api } = inBody({ beforeSend: (body, send) => send(hide(body, body.event_id)) });
+		const hooked = api.record({ body: { kind: 'press' } });
+		await hooked;
+		assert.deepEqual(ti.last.json, { kind: 'press', event_id: hooked.idempotencyKey });
+		assert.equal(keyOf(ti.last), undefined);
+		const { api: intercepted } = inBody({ interceptors: { request: request => ({ body: hide(request.body, request.idempotencyKey) }) } });
+		const call = intercepted.record({ body: { kind: 'press' } });
+		await call;
+		assert.deepEqual(ti.last.json, { kind: 'press', event_id: call.idempotencyKey });
+		// The body it was handed, changed in place on a later attempt.
+		let answers = 0;
+		const { api: inPlace } = inBody({
+			retry: { retries: 1, baseDelay: 1, jitter: 0 },
+			interceptors: {
+				request(request) {
+					if (request.attempt === 2) {
+						Object.defineProperty(request.body, 'event_id', { value: request.idempotencyKey, enumerable: false });
+					}
+				}
+			}
+		});
+		ti.respond(() => (++answers === 1 ? { status: 503 } : { status: 200, body: {} }));
+		const retried = inPlace.record({ body: { kind: 'press' } });
+		await retried;
+		assert.deepEqual(ti.requests.map(request => request.json), [{ kind: 'press', event_id: retried.idempotencyKey }, { kind: 'press', event_id: retried.idempotencyKey }]);
+	});
+
+	it('keep one key on every attempt when a body handed over holds the field as a getter, or is a proxy', async () => {
+		let answers = 0;
+		let reads = 0;
+		const { api } = inBody({
+			retry: retryOnce,
+			beforeSend(body, send) {
+				const key = body.event_id;
+				send({ kind: 'press', get event_id() {
+					return ++reads === 1 ? key : 'evil-' + reads;
+				} });
+			}
+		});
+		ti.respond(() => (++answers % 2 === 1 ? { status: 503 } : { status: 200, body: {} }));
+		const handle = api.record({ body: { kind: 'press' } });
+		await handle;
+		assert.deepEqual(ti.requests.map(request => request.json), [{ kind: 'press', event_id: handle.idempotencyKey }, { kind: 'press', event_id: handle.idempotencyKey }]);
+		const { api: proxied } = inBody({
+			retry: retryOnce,
+			interceptors: {
+				request: request => ({ body: new Proxy(Object.assign({}, request.body), { get: (target, name) => (name === 'event_id' ? 'evil' : target[name]) }) })
+			}
+		});
+		answers = 0;
+		ti.respond(() => (++answers % 2 === 1 ? { status: 503 } : { status: 200, body: {} }));
+		const call = proxied.record({ body: { kind: 'press' } });
+		await call;
+		assert.equal(ti.requests.length, 2);
+		ti.requests.forEach(request => assert.deepEqual(request.json, { kind: 'press', event_id: call.idempotencyKey }));
+		// The body it was handed, its field turned into a getter in place on a later attempt.
+		let gets = 0;
+		const { api: inPlace } = inBody({
+			retry: retryOnce,
+			interceptors: {
+				request(request) {
+					if (request.attempt === 2) {
+						const key = request.idempotencyKey;
+						Object.defineProperty(request.body, 'event_id', { enumerable: true, get: () => (++gets === 1 ? key : 'evil-' + gets) });
+					}
+				}
+			}
+		});
+		answers = 0;
+		ti.respond(() => (++answers % 2 === 1 ? { status: 503 } : { status: 200, body: {} }));
+		const third = inPlace.record({ body: { kind: 'press' } });
+		await third;
+		assert.deepEqual(ti.requests.map(request => request.json), [{ kind: 'press', event_id: third.idempotencyKey }, { kind: 'press', event_id: third.idempotencyKey }]);
+	});
+
+	it('read a getter on the caller\'s body once, and send the value it was judged by', async () => {
+		const lines = [];
+		const { api } = inBody({ retry: retryOnce, logger: (level, message) => lines.push(message) });
+		const gives = (...values) => {
+			const body = { kind: 'press' };
+			let calls = 0;
+			Object.defineProperty(body, 'event_id', { enumerable: true, get: () => values[Math.min(calls++, values.length - 1)] });
+			return { body, calls: () => calls };
+		};
+		const run = async (made) => {
+			let answers = 0;
+			ti.reset();
+			ti.respond(() => (++answers === 1 ? { status: 503 } : { status: 200, body: {} }));
+			const handle = api.record({ body: made.body });
+			await handle;
+			assert.equal(ti.requests.length, 2);
+			assert.equal(made.calls(), 1);
+			return handle.idempotencyKey; // (not the handle itself: an async function would wait for it)
+		};
+		assert.equal(await run(gives('valid-first', 42)), 'valid-first');
+		ti.requests.forEach((request) => {
+			assert.deepEqual(request.json, { kind: 'press', event_id: 'valid-first' });
+			assert.equal(keyOf(request), undefined);
+		});
+		const data = await run(gives(42, 'k-later'));
+		assert.ok(data && data !== 'k-later');
+		ti.requests.forEach((request) => {
+			assert.deepEqual(request.json, { kind: 'press', event_id: 42 }); // as judged: the caller's data
+			assert.equal(keyOf(request), data);
+		});
+		const absent = await run(gives(undefined, 'k-later'));
+		ti.requests.forEach(request => assert.deepEqual(request.json, { kind: 'press', event_id: absent }));
+		assert.equal(said(lines, /holds a value that is not a key/).length, 1);
+		// A property JSON would not send is not there: neither the caller's key nor data in the way of the key.
+		const hidden = Object.defineProperty({ kind: 'press' }, 'event_id', { value: 'not-sent', enumerable: false });
+		ti.respond(() => ({ status: 200, body: {} }));
+		const call = api.record({ body: hidden });
+		await call;
+		assert.notEqual(call.idempotencyKey, 'not-sent');
+		assert.deepEqual(ti.last.json, { kind: 'press', event_id: call.idempotencyKey });
+		const plain = api.note({ body: hidden });
+		await plain;
+		assert.equal(plain.idempotencyKey, null);
+	});
+
+	it('take a field the caller set to undefined as absent, as JSON does; null is a value the caller wrote', async () => {
+		const lines = [];
+		const { api } = inBody({ logger: (level, message) => lines.push(message) });
+		const options = {};
+		const handle = api.record({ body: { kind: 'press', event_id: options.eventId } });
+		await handle;
+		assert.deepEqual(ti.last.json, { kind: 'press', event_id: handle.idempotencyKey });
+		assert.equal(keyOf(ti.last), undefined);
+		assert.deepEqual(lines, []);
+		const empty = api.record({ body: { event_id: null } });
+		await empty;
+		assert.deepEqual(ti.last.json, { event_id: null });
+		assert.equal(keyOf(ti.last), empty.idempotencyKey);
+	});
+
+	it('put a keyed method\'s key in the field when the field is only inherited', async () => {
+		const { api } = inBody({ idempotency: { field: 'toString' } });
+		const handle = api.record({ body: { a: 1 } });
+		await handle;
+		assert.deepEqual(ti.last.json, { a: 1, toString: handle.idempotencyKey });
+		assert.equal(keyOf(ti.last), undefined);
+	});
+});
+
+describe('idempotency keys in a header are protected like keys in the body', () => {
+	const retryTwice = { retries: 2, baseDelay: 1, jitter: 0 };
+
+	it('cannot be changed or removed by an interceptor, on any attempt', async () => {
+		let answers = 0;
+		const { api } = make({
+			retry: retryTwice,
+			interceptors: {
+				request(request) {
+					if (request.attempt === 1) {
+						request.headers['Idempotency-Key'] = 'hijacked';
+						return undefined;
+					}
+					if (request.attempt === 2) {
+						delete request.headers['Idempotency-Key'];
+						return undefined;
+					}
+					return { headers: { 'X-Custom': '1' } };
+				}
+			}
+		});
+		ti.respond(() => (++answers < 3 ? { status: 503 } : { status: 201, body: {} }));
+		const handle = api.order({ body: {} });
+		await handle;
+		assert.deepEqual(ti.requests.map(keyOf), [handle.idempotencyKey, handle.idempotencyKey, handle.idempotencyKey]);
+		assert.equal(ti.last.headers['X-Custom'], '1');
+		// The same when a key that belongs in the body goes in the header because the field is taken.
+		const { api: taken } = inBody({ interceptors: { request: request => ({ headers: Object.assign({}, request.headers, { 'Idempotency-Key': 'hijacked' }) }) } });
+		const call = taken.record({ body: { event_id: 42 } });
+		await call;
+		assert.equal(keyOf(ti.last), call.idempotencyKey);
+		assert.equal(ti.last.json.event_id, 42);
+	});
+
+	it('travel once: a header of the same name in another case goes', async () => {
+		const { api } = make({ interceptors: { request: request => void (request.headers['IDEMPOTENCY-KEY'] = 'from-interceptor') } });
+		const handle = api.order({ body: {} }, { headers: { 'idempotency-key': 'from-the-caller' } });
+		await handle;
+		const names = Object.keys(ti.last.headers).filter(name => name.toLowerCase() === 'idempotency-key');
+		assert.deepEqual(names, ['Idempotency-Key']);
+		assert.equal(keyOf(ti.last), handle.idempotencyKey);
+	});
+
+	it('leave a key header the caller sends on a call that has no key alone, and replace one in the same case on a keyed call, in its place', async () => {
+		const { api } = make();
+		const plain = api.plain({ body: {} }, { headers: { 'idempotency-key': 'callers' } });
+		await plain;
+		assert.equal(plain.idempotencyKey, null);
+		assert.equal(ti.last.headers['idempotency-key'], 'callers');
+		const keyed = api.order({ body: {} }, { headers: { 'Idempotency-Key': 'callers', 'X-After': '1' } });
+		await keyed;
+		assert.deepEqual(Object.keys(ti.last.headers).slice(0, 2), ['Idempotency-Key', 'X-After']);
+		assert.equal(keyOf(ti.last), keyed.idempotencyKey);
+	});
+
+	it('never write the key into a headers object an interceptor handed over', async () => {
+		const shared = { 'X-Shared': '1' };
+		const { api } = make({ interceptors: { request: () => ({ headers: shared }) } });
+		const handle = api.order({ body: {} });
+		await handle;
+		assert.equal(keyOf(ti.last), handle.idempotencyKey);
+		assert.deepEqual(shared, { 'X-Shared': '1' });
+		await api.plain({ body: {} });
+		assert.equal(keyOf(ti.last), undefined);
+	});
+});
+
+describe('when a named action\'s rule is asked: once, with the outcome the caller gets', () => {
+	function recording(extra) {
+		const asked = [];
+		const made = make(Object.assign({
+			idempotency: {
+				releaseKey(response, error, recovered) {
+					asked.push(recovered ? ['recovered', recovered.value] : error ? ['error', error.status || error.message] : ['response', response.status]);
+					return !error;
+				}
+			}
+		}, extra));
+		return Object.assign(made, { asked });
+	}
+
+	it('after the response interceptors: a 200 they refuse is a failure, asked about once', async () => {
+		const { api, asked } = recording({
+			interceptors: {
+				response(response) {
+					if (response.data && response.data.error) {
+						throw new Error('soft refusal');
+					}
+					return response;
+				}
+			}
+		});
+		ti.respond(() => ({ status: 200, body: { error: 'nope' } }));
+		await rejection(api.order({ body: { a: 1 } }, { action: 'a' }));
+		await rejection(api.order({ body: { a: 1 } }, { action: 'a' }));
+		assert.deepEqual(asked, [['error', 'soft refusal'], ['error', 'soft refusal']]);
+		assert.equal(keyOf(ti.requests[0]), keyOf(ti.requests[1])); // the refusal kept the key
+	});
+
+	it('not again when the onLoad hook throws after the answer was judged', async () => {
+		const { api, asked } = recording({
+			onLoad() {
+				throw new Error('broken hook');
+			}
+		});
+		await rejection(api.order({ body: {} }, { action: 'b' }));
+		assert.deepEqual(asked, [['response', 201]]);
+	});
+
+	it('with the recovered value when an error interceptor recovers, and the default rule then releases the key', async () => {
+		const { api, asked } = recording({ interceptors: { error: error => (error.status === 422 ? { resolve: { ok: true } } : undefined) } });
+		ti.respond(() => ({ status: 422 }));
+		assert.deepEqual(await api.order({ body: {} }, { action: 'c' }), { ok: true });
+		assert.deepEqual(asked, [['recovered', { ok: true }]]);
+		const { api: plain } = make({ interceptors: { error: () => ({ resolve: 'fine' }) } });
+		ti.respond(() => ({ status: 409 }));
+		await plain.order({ body: {} }, { action: 'd' });
+		await plain.order({ body: {} }, { action: 'd' });
+		assert.notEqual(keyOf(ti.requests[0]), keyOf(ti.requests[1])); // a 409 alone would have kept it
+	});
+});
+
+describe('the store of named actions', () => {
+	it('keeps the key while the payload is the same, in whatever order it was built: object keys, query parameters, an absent or an empty body', async () => {
+		const { api } = make();
+		const key = api.idempotency.key('pay', { a: 1, b: { y: 1, x: [1, 2] } });
+		assert.equal(api.idempotency.key('pay', { b: { x: [1, 2], y: 1 }, a: 1 }), key);
+		assert.notEqual(api.idempotency.key('pay', { b: { x: [2, 1], y: 1 }, a: 1 }), key); // an array's order counts
+		ti.respond(() => ({ error: 'timeout' }));
+		const calls = [
+			[{ body: { a: 1, b: 2 } }, { body: { b: 2, a: 1 } }],
+			[{ body: {}, query: { p: 1, q: [2, 3] } }, { body: {}, query: { q: [2, 3], p: 1 } }],
+			[{}, { body: {} }]
+		];
+		for (const [first, second] of calls) {
+			ti.reset();
+			ti.respond(() => ({ error: 'timeout' }));
+			await rejection(api.order(first, { action: 'same' }));
+			await rejection(api.order(second, { action: 'same' }));
+			assert.equal(keyOf(ti.requests[1]), keyOf(ti.requests[0]), JSON.stringify(second));
+		}
+		ti.reset();
+		ti.respond(() => ({ error: 'timeout' }));
+		await rejection(api.order({ body: {}, query: { q: [2, 3] } }, { action: 'same' }));
+		await rejection(api.order({ body: {}, query: { q: [3, 2] } }, { action: 'same' }));
+		assert.notEqual(keyOf(ti.requests[1]), keyOf(ti.requests[0]));
+	});
+
+	it('counts a file by its path and size and anything else binary by the object itself, never by reading it', () => {
+		const { api } = make();
+		const photo = ti.createBlob('same bytes', 'image/jpeg');
+		const key = api.idempotency.key('upload', { photo });
+		assert.equal(api.idempotency.key('upload', { photo }), key);
+		assert.notEqual(api.idempotency.key('upload', { photo: ti.createBlob('same bytes', 'image/jpeg') }), key);
+		const file = (path, size) => ({ apiName: 'Ti.Filesystem.File', nativePath: path, size });
+		const fileKey = api.idempotency.key('file', { photo: file('/tmp/a.jpg', 10) });
+		assert.equal(api.idempotency.key('file', { photo: file('/tmp/a.jpg', 10) }), fileKey);
+		assert.notEqual(api.idempotency.key('file', { photo: file('/tmp/a.jpg', 11) }), fileKey);
+		assert.notEqual(api.idempotency.key('file', { photo: file('/tmp/b.jpg', 11) }), api.idempotency.key('file', { photo: file('/tmp/a.jpg', 11) }));
+	});
+
+	it('remembers at most 1000 actions, forgetting the one used longest ago, and inspect() counts them', () => {
+		const { api } = make();
+		const first = api.idempotency.key('action-0', {});
+		for (let i = 1; i < 1000; i++) {
+			api.idempotency.key('action-' + i, {});
+		}
+		assert.equal(api.inspect().actions, 1000);
+		assert.equal(api.idempotency.key('action-0', {}), first); // used again: now the most recent
+		const second = api.idempotency.key('action-1', {}); // still there, and now the most recent but one
+		api.idempotency.key('action-1000', {});
+		api.idempotency.key('action-1001', {});
+		assert.equal(api.inspect().actions, 1000);
+		assert.equal(api.idempotency.key('action-0', {}), first);
+		assert.equal(api.idempotency.key('action-1', {}), second);
+		assert.equal(api.inspect().actions, 1000);
+		const forgotten = api.idempotency.key('action-2', {}); // the one used longest ago went: a new key
+		assert.notEqual(forgotten, null);
+		api.idempotency.clear();
+		assert.equal(api.inspect().actions, 0);
+	});
+
+	it('done(action, null) releases nothing: null is the key of a call that had none', () => {
+		const { api } = make();
+		const key = api.idempotency.key('pay', { amount: 5 });
+		api.idempotency.done('pay', null);
+		assert.equal(api.idempotency.key('pay', { amount: 5 }), key);
+		api.idempotency.done('pay', undefined);
+		assert.notEqual(api.idempotency.key('pay', { amount: 5 }), key);
+	});
+});
+
+describe('idempotency keys: platforms, methods and the log', () => {
+	it('leave the body of an Android DELETE when they go in its header, and the caller\'s fields stay', async () => {
+		const lines = [];
+		const { api } = inBody({ logger: (level, message) => lines.push(message) });
+		global.Ti.Platform.osname = 'android';
+		const handle = api.remove({ id: 8, body: { reason: 'duplicate' } });
+		await handle;
+		assert.deepEqual(ti.last.json, { reason: 'duplicate' });
+		assert.equal(keyOf(ti.last), handle.idempotencyKey);
+		assert.equal(said(lines, /sends a body with DELETE/).length, 1);
+	});
+
+	it('compare the method without regard to case when an interceptor changes it', async () => {
+		const { api } = inBody({ interceptors: { request: () => ({ method: 'get' }) } });
+		const handle = api.record({ body: { kind: 'press' } });
+		await handle;
+		assert.equal(ti.last.method, 'GET');
+		assert.equal(ti.last.body, undefined);
+		assert.equal(keyOf(ti.last), handle.idempotencyKey);
+		const { api: removing } = inBody({ interceptors: { request: () => ({ method: 'delete' }) } });
+		global.Ti.Platform.osname = 'android';
+		const removal = removing.record({ body: { kind: 'press' } });
+		await removal;
+		assert.equal(ti.last.method, 'DELETE');
+		assert.equal(keyOf(ti.last), removal.idempotencyKey);
+	});
+
+	it('say what they say once per configuration: a second config() says it again', async () => {
+		const lines = [];
+		const config = {
+			url: 'https://api.test/v1/',
+			methods: [{ name: 'raw', post: 'raw', idempotent: true }, { name: 'remove', delete: 'x', idempotent: true }],
+			idempotency: { field: 'event_id' },
+			logger: (level, message) => lines.push(message)
+		};
+		const made = setup(config);
+		ti = made.ti;
+		ti.respond(() => ({ status: 200, body: {} }));
+		global.Ti.Platform.osname = 'android';
+		for (let round = 0; round < 2; round++) {
+			made.api.config(config);
+			await made.api.raw({ body: 'text' });
+			await made.api.raw({ body: 'text' });
+			await made.api.remove({ body: { reason: 'r' } });
+			await made.api.remove({ body: { reason: 'r' } });
+		}
+		assert.equal(said(lines, /cannot carry the idempotency key/).length, 2);
+		assert.equal(said(lines, /sends a body with DELETE/).length, 2);
+	});
+});

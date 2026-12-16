@@ -325,6 +325,9 @@ function Reste() {
 
 		state.config = config;
 		state.logger = createLogger(config);
+		// What the log says once per instance, it says once again for the new configuration.
+		state.keyWarnings = null;
+		state.warnedDeleteBody = false;
 		state.queryOptions = config.query ? Object.assign({}, DEFAULT_QUERY_OPTIONS, config.query) : DEFAULT_QUERY_OPTIONS;
 		state.retry = normalizeRetry(config.retry, null);
 		paginationDefaults = undefined;
@@ -654,7 +657,7 @@ function Reste() {
 		return data().optimistic(target, attributes, send, options);
 	};
 
-	/** Numbers for finding leaks: what is in flight, cached and kept per method and per model. */
+	/** Numbers for finding leaks: what is in flight, cached, kept per named action, per method and per model. */
 	reste.inspect = function () {
 		const variants = {};
 		records.forEach((record, name) => {
@@ -663,7 +666,7 @@ function Reste() {
 			}
 		});
 		return {
-			inFlight: state.active.size, shared: state.inflight.size, cache: state.cache.size, variants,
+			inFlight: state.active.size, shared: state.inflight.size, cache: state.cache.size, actions: state.keys.size, variants,
 			identity: dataLayer ? dataLayer.identity.sizes() : {},
 			loaded: { data: Boolean(dataLayer) || pagers } // whether this instance has needed models, collections, lists or pagers
 		};

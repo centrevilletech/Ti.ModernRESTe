@@ -387,6 +387,13 @@ Each call gets one key, sent as `Idempotency-Key` and reused by every retry of
 that call. It is on the returned handle (`handle.idempotencyKey`), on the
 response and on the error.
 
+Nothing on the way out changes the key: a request interceptor that changes or
+removes the header, or hands over headers without it, gets the call's key put
+back on that attempt, and a header of the same name in another case (one the
+caller or an interceptor added) is taken out, so a request carries one key. A
+header of that name passed with a call that has no key is sent as it is and
+does not make the call keyed; to pass a key, use the `idempotencyKey` option.
+
 When the *user* repeats an action (Retry after a timeout, the form unchanged),
 the server should see the same key again. Name the action:
 
@@ -401,22 +408,43 @@ gets a new key. Only the key the answered call used is released: when a slow
 answer to an earlier payload arrives after the action was repeated with a new
 one, the newer key stays.
 
+"The same request" is what goes on the wire, whatever order it was built in:
+object keys are compared in sorted order (nested ones too), the query's
+parameters in order of name (those of one name keep their order, as an
+array's items do), and an absent body is the same as an empty one; a GET's or
+a HEAD's body, which is never sent, does not count. A file in the body counts
+by its path and size, not its content: a file changed in place to the same
+size is not noticed. A blob or a buffer held only in memory counts as the
+object itself: the same object again is the same request, another one is a
+new request whatever it holds. Of each action only a digest is kept, never
+the body. An instance remembers the 1000 actions used last (the one used
+longest ago is forgotten first); `api.inspect().actions` counts them.
+
 Which answers end an action is the server's contract. Say it once, or per
-method; the rule gets `(response, null)` after a success and `(null, error)`
-after a failure, and a rule that throws keeps the key (the log says so):
+method. The rule is asked once per call, with the outcome the caller gets:
+`(response, null)` after a success, with the response as the response
+interceptors left it (a 200 that one of them refuses is a failure);
+`(null, error)` after a failure, with the error after the error interceptors
+and status hooks (before `mapError`); and `(null, null, { value })` when an
+error interceptor recovered the call with `{ resolve: value }`, which the
+default rule takes as a success. A callback that throws afterwards does not
+ask again; a call that is cancelled, dropped by a session reset or skipped by
+a hook is not asked about and keeps its key. A rule that throws keeps the key
+(the log says so):
 
 ```javascript
 idempotency: {
     // here a 409 is final, and only the API's own refusals are
     releaseKey: (response, error) => !error
-        || (error.kind === 'http' && [400, 403, 404, 409, 422].indexOf(error.status) !== -1
-            && Boolean(error.body && error.body.error))
+        || (Reste.ResteError.is(error) && error.kind === 'http'   // an interceptor may have put any Error in its place
+            && [400, 403, 404, 409, 422].indexOf(error.status) !== -1 && Boolean(error.body && error.body.error))
 }
 { name: 'cancelOrder', post: 'orders/<id>/cancel', idempotent: true, releaseKey: (response, error) => !error }
 ```
 
 `api.idempotency.key(action, payload)` and `.done(action)` do the same by hand;
-`.done(action, key)` releases the action only while `key` is still its key.
+`.done(action, key)` releases the action only while `key` is still its key, and
+`.done(action, null)` (the key of a call that had none) releases nothing.
 
 ### Keys in the body
 
@@ -436,16 +464,21 @@ it is on the handle, the response and the error as before. `field` is a
 top-level property name: `'meta.event_id'` is a field of that name, not a
 path.
 
-- A non-empty string the caller already put in the field (an own property
-  of the body) is the call's key for every retry: a caller that makes its
-  own ids keeps them, and a write with one is repeatable even if its method
-  is not keyed. The `idempotencyKey` call option wins over both.
+- The field is read as JSON sends it, once: an own, enumerable property (a
+  getter is called once, and the value it gave is the value judged and
+  sent); `undefined` counts as absent, as in JSON, so `{ kind, event_id:
+  options.eventId }` with no `eventId` is keyed as usual. `null` is a value
+  the caller wrote.
+- A non-empty string the caller already put in the field is the call's key
+  for every retry: a caller that makes its own ids keeps them, and a write
+  with one is repeatable even if its method is not keyed. The
+  `idempotencyKey` call option wins over both.
 - Any other value in the field (a number, a boolean, an object, `null`, an
   empty string) is the caller's data: it is sent exactly as written, and
   the call is keyed as if the field were absent. A keyed method then sends
   its key in the header, since the field is taken (the log says so once); a
   method that is not keyed sends none.
-- The caller's object is never changed: the key goes into a copy. A write
+- The caller's object is never changed: the body goes on as a copy. A write
   without a body gets one that holds only the key; a form body
   (`form: true`) carries it as a form field, and a multipart body (an object
   holding a file) as a multipart field.
@@ -458,18 +491,25 @@ path.
 - Nothing on the way out changes the key. A body that a `beforeSend` hook
   or an interceptor replaces, or a field they change, gets the call's key
   back on every attempt, and the interceptors of later attempts and the
-  verbose log see it there. When they make the body something that cannot
-  carry the field, or turn the call into a GET or a HEAD, the same key goes
-  in the header: the method's own (`idempotent: { field, header }`), else
-  `idempotency.header`.
+  verbose log see it there. A body they hand over is copied with the key
+  written as plain data, so a getter, a property JSON leaves out or a proxy
+  cannot decide what is sent. When they make the body something that cannot
+  carry the field, or turn the call into a GET or a HEAD (in any case of
+  letters), the same key goes in the header: the method's own
+  (`idempotent: { field, header }`), else `idempotency.header`.
 - Titanium's Android HTTP client sends a DELETE without its body. A keyed
   DELETE on Android sends its key in the header instead, and the log says
-  so once; with [method override](#method-override) it goes as a POST and
-  the key stays in the body. A body that held only the key is then not sent.
+  so once (as with every "once" here: once per configuration, so a second
+  `config()` says it again). The field leaves the body, the caller's other
+  fields stay, and a body that held nothing else is not sent at all. With
+  [method override](#method-override) the DELETE goes as a POST and the key
+  stays in the body.
 - `idempotent: false` makes no key and takes none from the body: a field
   the caller filled in is sent as plain data. A key passed with the call
   (`idempotencyKey`) still goes in the field.
-- `idempotent: {}`, or one with an empty `field`, follows the configuration.
+- At run time, `idempotent: {}`, or one with an empty `field`, follows the
+  configuration; the TypeScript declarations accept only a named `field` or
+  `header`.
 
 ## Caching
 
@@ -1299,16 +1339,16 @@ The example app prints the same measurements on a device (`RESTE-BENCH` lines).
 Verified by running, not only by unit tests:
 
 - **Node**: `npm test` runs the suite against the sources, the built
-  `reste.js` and the two-file build: 911 tests each time. Many of them are the same test
+  `reste.js` and the two-file build: 959 tests each time. Many of them are the same test
   repeated on each Backbone version Alloy ships (0.9.2, 1.1.2, 1.3.3, 1.4.0,
-  1.6.0); there are 417 distinct tests. They cover the request pipeline on a
+  1.6.0); there are 465 distinct tests. They cover the request pipeline on a
   scripted HTTP client, models and collections, an integration suite over real
   sockets against `test/server/server.js`, and 62 scenarios from upstream's
   README run against upstream and this build side by side.
-- **Mutation check**: `npm run mutate` breaks 77 safety-relevant lines one at
-  a time (what may be retried, what a session reset drops, what the log
-  prints, what the cache keeps, what a page may drop from a list); every one
-  makes a test fail.
+- **Mutation check**: `npm run mutate` breaks 135 safety-relevant lines one at
+  a time (what may be retried, where an idempotency key goes and when it is
+  released, what a session reset drops, what the log prints, what the cache
+  keeps, what a page may drop from a list); every one makes a test fail.
 - **Android**: Titanium SDK 13.4.1.GA, Alloy 3.0.1, Android 15 (API 35, x86_64
   container): the example app's 48 on-device checks pass.
 - **iOS**: Titanium SDK 13.4.1.GA, Alloy 3.0.1, iOS 27.0 simulator (iPhone 18

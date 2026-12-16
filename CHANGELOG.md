@@ -7,17 +7,24 @@
 - Idempotency keys in the request body: `idempotency: { field: 'event_id' }`
   for every keyed write, or `idempotent: { field }` / `idempotent: { header }`
   per method. Retries and named actions reuse the key as they do a header
-  key, and nothing on the way out (a hook, an interceptor) changes it; a
-  non-empty string the caller already put in the field becomes the call's
-  key, any other value is sent as written. GET, HEAD, a body that is not a
-  plain object (or has `toJSON`), and an Android DELETE without method
-  override send the key in the header, and the log says so once
-- `releaseKey(response, error)`, in `idempotency` and per method: whether an
-  answer ends a named action, so that repeating it gets a new key. The
-  default is the rule so far (a success, or a 4xx other than 408, 409, 425,
-  429); a rule that throws keeps the key
+  key, and nothing on the way out (a hook, an interceptor, a getter, a
+  property JSON leaves out, a proxy) changes it; the field is read once, as
+  JSON sends it (`undefined` is absent). A non-empty string the caller
+  already put in the field becomes the call's key, any other value is sent
+  as written. GET, HEAD, a body that is not a plain object (or has
+  `toJSON`), and an Android DELETE without method override send the key in
+  the header (an Android DELETE then without the field in its body), and the
+  log says so once per configuration
+- `releaseKey(response, error, recovered)`, in `idempotency` and per method:
+  whether an answer ends a named action, so that repeating it gets a new
+  key. Asked once per call, with the outcome the caller gets: after the
+  response interceptors, after the error interceptors and status hooks, or
+  with the value an error interceptor recovered with. The default is the
+  rule so far (a success, or a 4xx other than 408, 409, 425, 429), and a
+  recovered call counts as a success; a rule that throws keeps the key
 - `api.idempotency.done(action, key)`: releases the action only while `key`
-  is still its key
+  is still its key; `null` releases nothing
+- `api.inspect().actions`: how many named actions hold a key
 
 ### Changed
 
@@ -27,6 +34,21 @@
   used, so a slow answer to an earlier payload no longer releases the key of
   a newer one. `api.idempotency.key(action, payload)` still fingerprints the
   payload it is given
+- The fingerprint is of a canonical form: the order of object keys and of
+  query parameters no longer makes a new key, nor does an absent body
+  against an empty one. Only a digest is kept, not the payload, and an
+  instance remembers the 1000 actions used last. A file counts by its path
+  and size, a blob or a buffer held in memory by the object itself
+- A key in the header is protected like one in the body: a request
+  interceptor that changes or removes it gets the call's key put back, and a
+  header of the same name in another case is taken out (2.0.0 sent both).
+  A key header passed with a call that has no key is still sent as it is
+- A named action's key is released or kept by the outcome its caller gets:
+  a 200 that a response interceptor refuses no longer releases it, and a
+  failure an error interceptor recovers now does
+- A method that a request interceptor writes in lower case is compared, and
+  sent, in upper case (2.0.0 sent a `get` with a body)
+- A second `config()` says again what the log says once
 
 ## 2.0.0 — 2026-11-14
 

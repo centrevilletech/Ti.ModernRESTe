@@ -8,8 +8,13 @@ declare namespace Reste {
 	type Headers = Record<string, HeaderValue>;
 	/** A path into a response body ('data', 'result.rows') or a function of it. */
 	type Path<T = any> = string | ((body: any, context?: any) => T);
-	/** true: the answer ends the named action, and the next call gets a new key. Gets (response, null) or (null, error). */
-	type ReleaseKey = (response: Response | null, error: ResteError | null) => boolean;
+	/**
+	 * true: the answer ends the named action, and the next call gets a new key. Asked once per call, with the outcome
+	 * the caller gets: (response, null) after a success, the response as the response interceptors left it;
+	 * (null, error) after a failure, the error after the error interceptors and status hooks (an interceptor may have
+	 * replaced it with any Error); (null, null, { value }) when an error interceptor recovered the call.
+	 */
+	type ReleaseKey = (response: Response | null, error: ResteError | Error | null, recovered?: { value: any }) => boolean;
 
 	/** What a failed request rejects with (unless `mapError` turns it into something else). */
 	interface ResteError extends Error {
@@ -762,7 +767,10 @@ declare namespace Reste {
 		};
 		idempotency: {
 			key(action: string, payload?: any): string;
-			/** The action is over: the next call gets a new key. With `key`, only while that is still its key. */
+			/**
+			 * The action is over: the next call gets a new key. With `key`, only while that is still its key; `null` (the
+			 * key of a call that had none) releases nothing.
+			 */
 			done(action: string, key?: string | null): void;
 			generate(): string;
 			clear(): void;
@@ -786,8 +794,11 @@ declare namespace Reste {
 		models: Record<string, any>;
 		identity: { get(name: string, id: any): any; clear(name?: string): void; size(name: string): number; sizes(): Record<string, number> };
 		modelConfig?: Record<string, ModelDefinition>;
-		/** Counts for finding leaks: requests in flight, cached responses, compiled URL variants, identity maps. */
-		inspect(): { inFlight: number; shared: number; cache: number; variants: Record<string, number>; identity: Record<string, number>; loaded: { data: boolean } };
+		/**
+		 * Counts for finding leaks: requests in flight, cached responses, named actions holding a key (at most 1000),
+		 * compiled URL variants, identity maps.
+		 */
+		inspect(): { inFlight: number; shared: number; cache: number; actions: number; variants: Record<string, number>; identity: Record<string, number>; loaded: { data: boolean } };
 		/**
 		 * Loads what is otherwise loaded on first use (models, collections, lists, pagination; in the two-file
 		 * build: the second file). Call it in a quiet moment so the first list does not pay for it.

@@ -108,7 +108,7 @@ async function run(): Promise<void> {
 	loose.config({
 		idempotency: {
 			field: 'event_id',
-			releaseKey: (response, error) => response !== null || (error !== null && error.kind === 'http' && error.status < 500 && kept.indexOf(error.status) === -1)
+			releaseKey: (response, error) => response !== null || (Reste.ResteError.is(error) && error.kind === 'http' && error.status < 500 && kept.indexOf(error.status) === -1)
 		},
 		methods: [
 			{ name: 'press', post: 'events', idempotent: { field: 'event_id' }, releaseKey: (response: Reste.Response | null) => Boolean(response && response.status === 201) },
@@ -118,14 +118,22 @@ async function run(): Promise<void> {
 	});
 	const press = loose.press({ body: { kind: 'press' } }, { action: 'press' });
 	const pressKey: string | null = press.idempotencyKey;
-	if (pressKey) {
-		loose.idempotency.done('press', pressKey);
-	}
+	loose.idempotency.done('press', pressKey); // null releases nothing
 	loose.idempotency.done('press');
+	// The rule sees the error an interceptor may have replaced, and what an error interceptor recovered with.
+	api.config({
+		idempotency: {
+			releaseKey: (response, error, recovered) => (recovered ? recovered.value !== null : error instanceof Error ? !Reste.ResteError.is(error) : response !== null)
+		}
+	});
+	const actions: number = api.inspect().actions;
+	console.log(actions);
 	// @ts-expect-error a method's placement names a field or a header
 	api.config({ methods: [{ name: 'nowhere', post: 'x', idempotent: {} }] });
 	// @ts-expect-error releaseKey answers with a boolean
 	api.config({ idempotency: { releaseKey: () => 'yes' } });
+	// @ts-expect-error the error may be any Error an interceptor put in its place: narrow it before reading kind
+	api.config({ idempotency: { releaseKey: (response, error) => error !== null && error.kind === 'http' } });
 
 	const needed: boolean = api.preload().inspect().loaded.data;
 	console.log(needed);

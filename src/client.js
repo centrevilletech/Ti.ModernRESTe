@@ -96,6 +96,37 @@ const KEY_IN_HEADER = {
 	dropped: 'Titanium\'s Android HTTP client sends a DELETE without its body (methodOverride sends it as a POST); the idempotency key'
 };
 
+/**
+ * Writes the idempotency key's header: one key per request, so a header of that name in another spelling (one the
+ * caller or an interceptor added) is taken out first. The same spelling keeps its place.
+ */
+function setKeyHeader(headers, name, key) {
+	otherSpellings(headers, name).forEach((other) => {
+		delete headers[other];
+	});
+	headers[name] = key;
+}
+
+/** The names in `headers` that are `name` in another case. */
+function otherSpellings(headers, name) {
+	const wanted = name.toLowerCase();
+	return Object.keys(headers).filter(other => other !== name && other.toLowerCase() === wanted);
+}
+
+/**
+ * The URL with its query's parameters in order of name (parameters of one name keep their order): what a named
+ * action's fingerprint sees, so that the order a query object was built in does not make a new key.
+ */
+function sortedQuery(url) {
+	const mark = url.indexOf('?');
+	if (mark === -1) {
+		return url;
+	}
+	const pairs = url.slice(mark + 1).split('&').map((pair, index) => ({ pair, index, name: pair.split('=')[0] }));
+	pairs.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.index - b.index));
+	return url.slice(0, mark + 1) + pairs.map(item => item.pair).join('&');
+}
+
 /** Titanium's Android HTTP client sends a DELETE without its body (verified on SDK 13.4.1); iOS sends it. */
 function dropsBody(method) {
 	return method === 'DELETE' && typeof Ti !== 'undefined' && Boolean(Ti.Platform) && Ti.Platform.osname === 'android';
@@ -137,6 +168,8 @@ function createPipeline(state) {
 			timeout: 0,
 			idempotencyKey: null,
 			keyField: null, // the body field that carries the key (null: the header)
+			keyBody: null, // the body made here to carry the key: the one body placeKey() trusts as it is
+			keyAsked: false, // whether the action's releaseKey rule has been asked: once per call
 			action: null,
 			generation: state.generation,
 			attempt: 0,
@@ -245,8 +278,15 @@ function createPipeline(state) {
 		// GET or a HEAD sends no body: its key is in the header, and a body it was given holds none.
 		const bodied = ctx.method !== 'GET' && ctx.method !== 'HEAD';
 		const field = !bodied ? null : endpoint.keyField !== undefined ? endpoint.keyField : state.idempotency.field;
-		const own = field && endpoint.idempotent !== false && carries(ctx.body) && has(ctx.body, field)
-			&& isKey(ctx.body[field]) ? ctx.body[field] : null;
+		let value;
+		if (field && carries(ctx.body) && ctx.body !== undefined) {
+			// The caller's value in the field is read once, as JSON would send it (an own, enumerable property; a
+			// getter is called once; undefined is absent), into a copy that is what goes on: the value judged here is
+			// the value sent, and the caller's object is never changed.
+			value = fieldValue(ctx.body, field);
+			ctx.body = rewrite(ctx.body, field, value, value === undefined);
+		}
+		const own = endpoint.idempotent !== false && isKey(value) ? value : null;
 		if (options.idempotencyKey) {
 			ctx.idempotencyKey = options.idempotencyKey;
 		} else if (own) {
@@ -255,7 +295,13 @@ function createPipeline(state) {
 			|| (endpoint.idempotent !== false && state.idempotency.methods.indexOf(ctx.method) !== -1)) {
 			if (options.action) {
 				ctx.action = options.action;
-				ctx.idempotencyKey = state.keys.key(options.action, { method: ctx.method, url: ctx.url, body: ctx.body });
+				// What the action sends, as the wire sees it: a GET's or a HEAD's body is never sent, an absent body
+				// goes as an empty one, and the order of the query's parameters is not part of it.
+				ctx.idempotencyKey = state.keys.key(options.action, {
+					method: ctx.method,
+					url: sortedQuery(ctx.url),
+					body: !bodied ? undefined : ctx.body === undefined ? EMPTY : ctx.body
+				});
 			} else {
 				ctx.idempotencyKey = state.keys.generate();
 			}
@@ -263,20 +309,73 @@ function createPipeline(state) {
 		if (ctx.idempotencyKey && field) {
 			if (!carries(ctx.body)) {
 				keyInHeader(ctx, field, 'shape');
-			} else if (has(ctx.body, field) && !isKey(ctx.body[field])) {
+			} else if (value !== undefined && !isKey(value)) {
 				keyInHeader(ctx, field, 'taken'); // the caller's own value, which is not a key: sent as it is
 			} else {
 				// Sent in the body: a copy, so the caller's object is never changed, and interceptors, hooks and the
 				// debug log see the body as it goes out. placeKey() keeps it there on every attempt.
 				ctx.keyField = field;
-				ctx.body = Object.assign({}, ctx.body, { [field]: ctx.idempotencyKey });
+				ctx.body = ctx.keyBody = rewrite(ctx.body, field, ctx.idempotencyKey);
 			}
 		}
+	}
+
+	/**
+	 * The value of `field` in a plain-object body as JSON would send it: an own, enumerable property, read once (a
+	 * getter is called once); undefined when there is none.
+	 */
+	function fieldValue(body, field) {
+		const descriptor = Object.getOwnPropertyDescriptor(body, field);
+		if (!descriptor || !descriptor.enumerable) {
+			return undefined;
+		}
+		return has(descriptor, 'value') ? descriptor.value : body[field];
+	}
+
+	/** True when `body` holds `key` in `field` as JSON will send it: an own, enumerable, plain data property. */
+	function holdsKey(body, field, key) {
+		const descriptor = Object.getOwnPropertyDescriptor(body, field);
+		return Boolean(descriptor) && descriptor.enumerable === true && has(descriptor, 'value') && descriptor.value === key;
 	}
 
 	/** True when `body` can carry the key as a field: none yet, or a plain object that serialises as it is. */
 	function carries(body) {
 		return body === undefined || (isPlainObject(body) && !isFunction(body.toJSON));
+	}
+
+	/**
+	 * A copy of a plain-object body (or of none) with `field` holding `value` as plain data, where the field was or
+	 * else at the end; with `drop`, without the field. Every other own enumerable property is read once and kept in
+	 * its place; the object it is given is never changed.
+	 */
+	function rewrite(body, field, value, drop) {
+		const copy = {};
+		let placed = Boolean(drop);
+		if (body !== undefined) {
+			const names = Object.keys(body);
+			for (let i = 0; i < names.length; i++) {
+				if (names[i] !== field) {
+					setData(copy, names[i], body[names[i]]);
+				} else if (!placed) {
+					setData(copy, field, value);
+					placed = true;
+				}
+			}
+			const symbols = Object.getOwnPropertySymbols(body);
+			for (let i = 0; i < symbols.length; i++) {
+				if (Object.prototype.propertyIsEnumerable.call(body, symbols[i])) {
+					setData(copy, symbols[i], body[symbols[i]]);
+				}
+			}
+		}
+		if (!placed) {
+			setData(copy, field, value);
+		}
+		return copy;
+	}
+
+	function setData(object, name, value) {
+		Object.defineProperty(object, name, { value, writable: true, enumerable: true, configurable: true });
 	}
 
 	/** Only a non-empty string is a key: any other value in the field is the caller's data, sent as it is. */
@@ -297,37 +396,61 @@ function createPipeline(state) {
 	}
 
 	/**
-	 * Keeps a key that travels in the body there on this attempt: put back when a hook or an interceptor replaced
-	 * the body or changed the field. It goes in the header instead (the same key) when this attempt cannot carry
-	 * it in the body: the body is no longer a plain object, there is no body (the method became a GET or a HEAD),
-	 * or the platform drops it (Android's DELETE, unless methodOverride sends it as a POST).
+	 * Puts the call's key where it goes on this attempt, whatever the hooks and interceptors did on the way out. In
+	 * the header (the method's own, else the configured one) when the call has no body field, and when this attempt
+	 * cannot carry it in the body: the body is no longer a plain object, there is no body (the method became a GET
+	 * or a HEAD), or the platform drops it (Android's DELETE, unless methodOverride sends it as a POST; the key then
+	 * leaves the body). Otherwise in the body field, put back when a hook or an interceptor replaced the body or
+	 * changed the field.
 	 */
 	function placeKey(ctx) {
-		const field = ctx.keyField;
 		const key = ctx.idempotencyKey;
-		if (!field || !key) {
+		if (!key) {
+			return;
+		}
+		const field = ctx.keyField;
+		const header = ctx.endpoint.keyHeader || state.idempotency.header;
+		if (!field) {
+			putKeyHeader(ctx, header, key);
 			return;
 		}
 		const method = ctx.method;
-		const header = ctx.endpoint.keyHeader || state.idempotency.header;
 		if (method === 'GET' || method === 'HEAD') {
-			ctx.headers[header] = key;
+			putKeyHeader(ctx, header, key);
 			return;
 		}
 		if (!carries(ctx.body)) {
-			ctx.headers[header] = key;
+			putKeyHeader(ctx, header, key);
 			keyInHeader(ctx, field, 'shape');
 			return;
 		}
-		const body = has(ctx.body, field) && ctx.body[field] === key ? ctx.body : Object.assign({}, ctx.body, { [field]: key });
+		// Only the body made here is trusted as it is, and only while its field still holds the key as plain data
+		// (an interceptor may have changed it in place): any other body is copied with the key written as data, so
+		// neither a getter nor a property JSON leaves out nor a proxy decides what is sent.
+		const body = ctx.body === ctx.keyBody && holdsKey(ctx.body, field, key) ? ctx.body : rewrite(ctx.body, field, key);
 		if (!dropsBody(method) || overrideHeader(ctx, body)) {
-			ctx.body = body; // kept: later attempts, their interceptors and the log see the key
+			ctx.body = ctx.keyBody = body; // kept: later attempts, their interceptors and the log see the key
 			return;
 		}
-		// The body would not reach the server: a body that held nothing but the key is not sent at all.
-		ctx.body = Object.keys(body).length === 1 ? undefined : body;
-		ctx.headers[header] = key;
+		// The body would not reach the server: the key goes in the header and out of the body, and a body that held
+		// nothing else is not sent at all.
+		const rest = rewrite(body, field, null, true);
+		ctx.body = hasBody(rest) ? rest : undefined;
+		putKeyHeader(ctx, header, key);
 		keyInHeader(ctx, field, 'dropped');
+	}
+
+	/**
+	 * The key in its header, once: put back when a hook or an interceptor changed or removed it, and any other
+	 * spelling of the header's name taken out. Headers an interceptor handed over are copied, never written into
+	 * (the object may be shared with other calls).
+	 */
+	function putKeyHeader(ctx, name, key) {
+		if (!isObject(ctx.headers) || ctx.headers[name] !== key || otherSpellings(ctx.headers, name).length > 0) {
+			const headers = Object.assign({}, ctx.headers);
+			setKeyHeader(headers, name, key);
+			ctx.headers = headers;
+		}
 	}
 
 	function resolveHeaders(ctx) {
@@ -353,7 +476,7 @@ function createPipeline(state) {
 			mergeHeaders(out, ctx.options.headers);
 		}
 		if (ctx.idempotencyKey && !ctx.keyField) {
-			out[ctx.endpoint.keyHeader || state.idempotency.header] = ctx.idempotencyKey;
+			setKeyHeader(out, ctx.endpoint.keyHeader || state.idempotency.header, ctx.idempotencyKey);
 		}
 		return out;
 	}
@@ -471,7 +594,8 @@ function createPipeline(state) {
 				Object.assign(request, result);
 			}
 			if (index >= chain.length) {
-				ctx.method = request.method;
+				// A method compares in upper case everywhere (GET and HEAD send no body, a DELETE may lose its own).
+				ctx.method = typeof request.method === 'string' ? request.method.toUpperCase() : request.method;
 				ctx.url = request.url;
 				ctx.headers = request.headers;
 				ctx.body = request.body;
@@ -1033,9 +1157,9 @@ function createPipeline(state) {
 				state.cache.invalidate(endpoint.invalidates[i]);
 			}
 		}
-		releaseKey(ctx, response, null);
 		const chain = interceptorsFor(ctx, 'response');
 		if (!chain) {
+			releaseKey(ctx, response, null);
 			deliver(ctx, response.data, response, false);
 			return;
 		}
@@ -1050,6 +1174,7 @@ function createPipeline(state) {
 				current = result;
 			}
 			if (index >= chain.length) {
+				releaseKey(ctx, current, null); // the response the caller gets, as the interceptors left it
 				deliver(ctx, current.data, current, false);
 				return;
 			}
@@ -1161,7 +1286,9 @@ function createPipeline(state) {
 			if (result instanceof Error) {
 				current = result;
 			} else if (isObject(result) && has(result, 'resolve')) {
-				deliver(ctx, result.resolve, null, false); // the interceptor recovered the request
+				// The interceptor recovered the request: the caller gets a value, and that is what the rule is asked.
+				releaseKey(ctx, null, null, { value: result.resolve });
+				deliver(ctx, result.resolve, null, false);
 				return;
 			}
 			if (index >= chain.length) {
@@ -1335,18 +1462,22 @@ function createPipeline(state) {
 	}
 
 	/**
-	 * A named action got its answer: the method's `releaseKey(response, error)`, else the configuration's, else the
-	 * default rule says whether repeating it is a new action. Only the key this call used is released, so a slow
-	 * answer to an earlier payload leaves the key of a newer one alone. A rule that throws keeps the key.
+	 * A named action got its answer: the method's `releaseKey(response, error, recovered)`, else the
+	 * configuration's, else the default rule says whether repeating it is a new action. Asked once per call, with
+	 * the outcome its caller gets: the response as the response interceptors left it, the error after the error
+	 * interceptors and status hooks, or the value an error interceptor recovered with; a callback that throws
+	 * afterwards does not ask again. Only the key this call used is released, so a slow answer to an earlier
+	 * payload leaves the key of a newer one alone. A rule that throws keeps the key.
 	 */
-	function releaseKey(ctx, response, error) {
-		if (!ctx.action) {
+	function releaseKey(ctx, response, error, recovered) {
+		if (!ctx.action || ctx.keyAsked || ctx.background) {
 			return;
 		}
+		ctx.keyAsked = true;
 		const rule = ctx.endpoint.releaseKey || state.idempotency.releaseKey || definiteAnswer;
 		let release = false;
 		try {
-			release = Boolean(rule(response, error));
+			release = Boolean(rule(response, error, recovered));
 		} catch (thrown) {
 			logger().always('releaseKey for ' + ctx.endpoint.name + ' threw: ' + (thrown && thrown.message ? thrown.message : thrown)
 				+ '; the key of "' + ctx.action + '" is kept');
